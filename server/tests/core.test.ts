@@ -1,0 +1,60 @@
+import { expect, test } from "bun:test";
+import { rmSync } from "node:fs";
+import { resolve } from "node:path";
+import { FRAME_SAMPLES_48K, StreamingResampler44to48, downsample48to16 } from "../src/audio";
+import { ConfigStore } from "../src/config";
+import { enforceSpeakableSummary } from "../src/orchestrator";
+
+test("enforceSpeakableSummary enforces <= 50 words and strips forbidden tokens", () => {
+  const dirty =
+    "Check https://example.com/foo and /Users/nix/app/main.ts and commit deadbeef123456 `code` " +
+    Array.from({ length: 65 }, (_, i) => `word${i}`).join(" ");
+  const clean = enforceSpeakableSummary(dirty, 50);
+  expect(clean).not.toContain("https://");
+  expect(clean).not.toContain("/Users/nix");
+  expect(clean).not.toContain("deadbeef123456");
+  expect(clean).not.toContain("`");
+  expect(clean.split(/\s+/).length).toBeLessThanOrEqual(50);
+});
+
+test("StreamingResampler44to48 emits 960-sample 48kHz frames across uneven chunks", () => {
+  const resampler = new StreamingResampler44to48();
+  // 44100 * 0.1s = 4410 samples -> 8820 bytes -> ~4800 samples @ 48kHz = 5 frames of 960
+  const chunk = Buffer.alloc(8820);
+  const framesA = resampler.push(chunk.subarray(0, 3001)); // odd byte boundary
+  const framesB = resampler.push(chunk.subarray(3001));
+  const all = [...framesA, ...framesB];
+  expect(all.length).toBeGreaterThanOrEqual(4);
+  expect(all[0]!.length).toBe(FRAME_SAMPLES_48K);
+
+  const down = downsample48to16(all[0]!);
+  expect(down.length).toBe(320);
+});
+
+test("ConfigStore manages settings and custom vocabulary CRUD", () => {
+  const tmpFile = resolve(import.meta.dir, "tmp-settings.json");
+  rmSync(tmpFile, { force: true });
+  try {
+    const store = new ConfigStore(tmpFile);
+    const added = store.upsertVocab({
+      word: "Docker",
+      pronunciation: "daw-ker",
+      variants: "talker, darker",
+      meaning: "Container tool Docker",
+    });
+    expect(store.settings.customVocabulary.length).toBe(1);
+    store.update({ voice: "weston", sttLanguage: "hi" });
+    expect(store.settings.voice).toBe("weston");
+    expect(store.settings.sttLanguage).toBe("hi");
+    expect(store.deleteVocab(added.id)).toBe(true);
+    expect(store.settings.customVocabulary.length).toBe(0);
+
+    store.update({ orchestratorModel: "opencode-go/deepseek-v4.1-flash" });
+    const target = store.resolveOrchestratorTarget();
+    expect(target.provider).toBe("opencode-go");
+    expect(target.model).toBe("deepseek-v4.1-flash");
+    expect(target.chatUrl).toBe("https://opencode.ai/inference/go/openai/v1/chat/completions");
+  } finally {
+    rmSync(tmpFile, { force: true });
+  }
+});

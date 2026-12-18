@@ -1,0 +1,738 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>opencode-call · Voice Console</title>
+  <style>
+    :root {
+      --bg: #0b101b;
+      --panel: #131b2c;
+      --panel-2: #192338;
+      --border: #25324d;
+      --text: #e6edf7;
+      --muted: #8fa3c4;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 20px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 18px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.listening { color: var(--green); border-color: rgba(34,197,94,0.4); }
+    .pill.speaking { color: var(--accent); border-color: rgba(56,189,248,0.4); }
+    .pill.thinking { color: var(--amber); border-color: rgba(245,158,11,0.4); }
+    .pill.barge_in { color: var(--purple); border-color: rgba(167,139,250,0.4); }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      transition: opacity 0.15s, background 0.15s;
+    }
+    button:hover { opacity: 0.9; }
+    button.primary { background: #16a34a; border-color: #16a34a; color: #fff; }
+    button.danger { background: #dc2626; border-color: #dc2626; color: #fff; }
+    button.accent { background: #0284c7; border-color: #0284c7; color: #fff; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1.3fr 1fr;
+      gap: 16px;
+      padding: 16px 20px;
+      max-width: 1360px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    @media (max-width: 900px) {
+      main { grid-template-columns: 1fr; padding: 12px; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .card-header {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 14px;
+      font-weight: 700;
+    }
+    .call-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      padding: 14px 16px;
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--border);
+    }
+    .transcript-list {
+      flex: 1;
+      padding: 14px 16px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-height: 360px;
+      max-height: 62vh;
+    }
+    .msg {
+      padding: 10px 12px;
+      border-radius: 12px;
+      max-width: 88%;
+      font-size: 14px;
+      line-height: 1.45;
+    }
+    .msg.user {
+      align-self: flex-end;
+      background: #1d3557;
+      border: 1px solid #2c4c7c;
+    }
+    .msg.assistant {
+      align-self: flex-start;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+    }
+    .msg-meta {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+    .prompt-bar {
+      display: flex;
+      gap: 8px;
+      padding: 12px 16px;
+      border-top: 1px solid var(--border);
+    }
+    input, select, textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    .prompt-bar input { flex: 1; }
+    .side-col {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .tasks-list {
+      padding: 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 44vh;
+      overflow-y: auto;
+    }
+    .task-item {
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .task-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .task-title { font-weight: 600; font-size: 13px; }
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      text-transform: uppercase;
+    }
+    .badge.running, .badge.queued { background: rgba(245,158,11,0.18); color: var(--amber); }
+    .badge.completed { background: rgba(34,197,94,0.18); color: var(--green); }
+    .badge.cancelled { background: rgba(143,163,196,0.18); color: var(--muted); }
+    .badge.failed { background: rgba(239,68,68,0.18); color: var(--red); }
+    .task-sub { font-size: 12px; color: var(--muted); }
+    .connect-box {
+      padding: 14px 16px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .connect-box img {
+      width: 96px;
+      height: 96px;
+      border-radius: 8px;
+      background: #fff;
+      padding: 4px;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--accent); }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 8, 15, 0.78);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      width: 100%;
+      max-width: 720px;
+      max-height: 90vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .modal-body {
+      padding: 16px 20px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    @media (max-width: 640px) { .grid-2 { grid-template-columns: 1fr; } }
+    label.field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .vocab-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .vocab-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 10px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font-size: 13px;
+    }
+    .empty { color: var(--muted); font-size: 13px; text-align: center; padding: 18px 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>opencode-call</span>
+      <span id="callStatePill" class="pill"><span class="dot"></span><span id="callStateText">Idle</span></span>
+      <span id="workingPill" class="pill">0 working</span>
+    </div>
+    <div class="header-actions">
+      <button id="openSettingsBtn">Settings &amp; Vocabulary</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <div class="card-header">
+        <span>Phone Call &amp; Conversation</span>
+        <span id="voiceInfo" class="task-sub">Voice: nadine</span>
+      </div>
+      <div class="call-controls">
+        <button id="callBtn" class="primary">Start Call</button>
+        <button id="hangupBtn" class="danger" disabled>Hang Up</button>
+        <button id="muteBtn" disabled>Mute Mic</button>
+        <audio id="remoteAudio" autoplay playsinline></audio>
+      </div>
+      <div id="transcriptList" class="transcript-list">
+        <div class="empty">Start a voice call or send a test prompt below.</div>
+      </div>
+      <form id="textPromptForm" class="prompt-bar">
+        <input id="textPromptInput" type="text" placeholder="Type a prompt to test orchestrator + subagent + TTS..." />
+        <button type="submit" class="accent">Send</button>
+      </form>
+    </section>
+
+    <div class="side-col">
+      <section class="card">
+        <div class="card-header">
+          <span>Currently Working</span>
+          <span id="activeCountBadge" class="task-sub">0 active</span>
+        </div>
+        <div id="tasksList" class="tasks-list">
+          <div class="empty">No background tasks running.</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <span>Direct Mobile Connection</span>
+          <span class="task-sub">Same Wi-Fi / LAN</span>
+        </div>
+        <div class="connect-box">
+          <img id="qrImg" alt="Connect QR" />
+          <div>
+            <div style="font-size:13px;font-weight:600;margin-bottom:4px;">Desktop Server Address</div>
+            <div id="lanUrlText" class="mono">Loading...</div>
+            <div class="task-sub" style="margin-top:6px;">
+              Enter this host &amp; port in the Android app or open it in your phone browser.
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <div id="settingsModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="card-header">
+        <span>Settings &amp; Custom Vocabulary</span>
+        <button id="closeSettingsBtn">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="grid-2">
+          <label class="field">
+            TTS Voice (HeyGen)
+            <select id="setVoice"></select>
+          </label>
+          <label class="field">
+            STT Language
+            <select id="setLang">
+              <option value="auto">Auto-detect (English / Hindi / Hinglish)</option>
+              <option value="hi">Hindi (hi)</option>
+              <option value="en">English (en)</option>
+            </select>
+          </label>
+          <label class="field">
+            Orchestrator Model
+            <input id="setModel" type="text" />
+          </label>
+          <label class="field">
+            Workspace Directory
+            <input id="setWorkspace" type="text" />
+          </label>
+          <label class="field">
+            VAD Sensitivity (RMS Threshold)
+            <input id="setVadRms" type="number" min="100" max="8000" />
+          </label>
+          <label class="field">
+            Silence Pause (ms)
+            <input id="setVadSilence" type="number" min="250" max="3000" />
+          </label>
+          <label class="field">
+            Barge-In RMS Threshold
+            <input id="setBargeRms" type="number" min="200" max="12000" />
+          </label>
+          <label class="field" style="justify-content:center;">
+            <span style="display:flex;align-items:center;gap:8px;color:var(--text);font-size:13px;">
+              <input id="setEchoGuard" type="checkbox" />
+              Mute mic input during TTS (if speaker echoes)
+            </span>
+          </label>
+        </div>
+        <div>
+          <button id="saveSettingsBtn" class="accent">Save Audio &amp; Model Settings</button>
+        </div>
+
+        <hr style="border:none;border-top:1px solid var(--border);width:100%;" />
+
+        <div>
+          <div style="font-weight:700;font-size:14px;margin-bottom:6px;">
+            Custom Vocabulary &amp; Pronunciation Dictionary
+          </div>
+          <div class="task-sub" style="margin-bottom:10px;">
+            Add Hindi, Hinglish, or project terms that STT frequently mishears so the orchestrator normalizes them automatically.
+          </div>
+          <form id="vocabForm" class="grid-2" style="margin-bottom:12px;">
+            <input id="vocabWord" type="text" placeholder="Intended Word (e.g. Docker / नमस्ते / deploy)" required />
+            <input id="vocabPron" type="text" placeholder="Pronunciation hint (e.g. daw-ker)" />
+            <input id="vocabVariants" type="text" placeholder="Misheard STT variants (comma separated)" />
+            <input id="vocabMeaning" type="text" placeholder="Meaning / Canonical replacement" />
+            <div style="grid-column:1 / -1;">
+              <button type="submit" class="primary">Add Word</button>
+            </div>
+          </form>
+          <div id="vocabList" class="vocab-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let ws = null;
+    let pc = null;
+    let localStream = null;
+    let currentPeerId = null;
+    let muted = false;
+    let latestSettings = null;
+
+    const $ = (id) => document.getElementById(id);
+
+    function setCallState(state) {
+      const pill = $("callStatePill");
+      pill.className = "pill " + state;
+      $("callStateText").textContent = state.replace("_", " ");
+    }
+
+    function renderTranscript(items) {
+      const list = $("transcriptList");
+      if (!items || items.length === 0) {
+        list.innerHTML = '<div class="empty">Start a voice call or send a test prompt below.</div>';
+        return;
+      }
+      list.innerHTML = "";
+      for (const item of items) {
+        appendTranscriptItem(item, false);
+      }
+      list.scrollTop = list.scrollHeight;
+    }
+
+    function appendTranscriptItem(item, scroll = true) {
+      const list = $("transcriptList");
+      const empty = list.querySelector(".empty");
+      if (empty) empty.remove();
+      const div = document.createElement("div");
+      div.className = "msg " + (item.role === "user" ? "user" : "assistant");
+      if (item.role === "user") {
+        const raw = document.createElement("div");
+        raw.textContent = item.rawText || item.text || "";
+        div.appendChild(raw);
+        if (item.rewrittenPrompt && item.rewrittenPrompt !== item.rawText) {
+          const meta = document.createElement("div");
+          meta.className = "msg-meta";
+          meta.textContent = "Rewritten -> " + item.rewrittenPrompt;
+          div.appendChild(meta);
+        }
+      } else {
+        div.textContent = item.text || "";
+      }
+      list.appendChild(div);
+      if (scroll) list.scrollTop = list.scrollHeight;
+    }
+
+    function renderTasks(tasks, activeCount) {
+      $("workingPill").textContent = `${activeCount} working`;
+      $("activeCountBadge").textContent = `${activeCount} active`;
+      const list = $("tasksList");
+      if (!tasks || tasks.length === 0) {
+        list.innerHTML = '<div class="empty">No background tasks running.</div>';
+        return;
+      }
+      list.innerHTML = "";
+      for (const t of tasks) {
+        const item = document.createElement("div");
+        item.className = "task-item";
+
+        const top = document.createElement("div");
+        top.className = "task-top";
+        const title = document.createElement("span");
+        title.className = "task-title";
+        title.textContent = t.title;
+        const badge = document.createElement("span");
+        badge.className = "badge " + t.status;
+        badge.textContent = t.status;
+        top.append(title, badge);
+
+        const prog = document.createElement("div");
+        prog.className = "task-sub";
+        prog.textContent = `${t.progressText} · ${t.rewrittenPrompt}`;
+
+        item.append(top, prog);
+
+        if (t.resultSummary) {
+          const res = document.createElement("div");
+          res.style.fontSize = "12px";
+          res.textContent = t.resultSummary;
+          item.appendChild(res);
+        }
+
+        if (t.status === "running" || t.status === "queued") {
+          const btn = document.createElement("button");
+          btn.className = "danger";
+          btn.style.padding = "4px 10px";
+          btn.style.fontSize = "12px";
+          btn.style.alignSelf = "flex-end";
+          btn.textContent = "Stop";
+          btn.onclick = async () => {
+            await fetch(`/api/tasks/${t.taskId}/stop`, { method: "POST" });
+          };
+          item.appendChild(btn);
+        }
+        list.appendChild(item);
+      }
+    }
+
+    function applySettings(s) {
+      latestSettings = s;
+      $("voiceInfo").textContent = `Voice: ${s.voice} · STT: ${s.sttLanguage}`;
+      const voiceSel = $("setVoice");
+      voiceSel.innerHTML = "";
+      for (const v of s.availableVoices || []) {
+        const opt = document.createElement("option");
+        opt.value = v;
+        opt.textContent = v;
+        if (v === s.voice) opt.selected = true;
+        voiceSel.appendChild(opt);
+      }
+      $("setLang").value = s.sttLanguage || "auto";
+      $("setModel").value = s.orchestratorModel || "";
+      $("setWorkspace").value = s.workspaceDir || "";
+      $("setVadRms").value = s.vadRmsThreshold;
+      $("setVadSilence").value = s.vadSilenceMs;
+      $("setBargeRms").value = s.bargeInRmsThreshold;
+      $("setEchoGuard").checked = Boolean(s.echoGuardDuringTts);
+      renderVocab(s.customVocabulary || []);
+    }
+
+    function renderVocab(vocab) {
+      const list = $("vocabList");
+      if (!vocab.length) {
+        list.innerHTML = '<div class="empty">No custom vocabulary entries yet.</div>';
+        return;
+      }
+      list.innerHTML = "";
+      for (const v of vocab) {
+        const row = document.createElement("div");
+        row.className = "vocab-row";
+        const info = document.createElement("div");
+        info.innerHTML = `<strong>${escapeHtml(v.word)}</strong>` +
+          (v.pronunciation ? ` <span class="task-sub">(${escapeHtml(v.pronunciation)})</span>` : "") +
+          `<div class="task-sub">Variants: ${escapeHtml(v.variants || "-")} · Meaning: ${escapeHtml(v.meaning || "-")}</div>`;
+        const del = document.createElement("button");
+        del.className = "danger";
+        del.textContent = "Delete";
+        del.onclick = async () => {
+          await fetch(`/api/vocabulary/${v.id}`, { method: "DELETE" });
+        };
+        row.append(info, del);
+        list.appendChild(row);
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    function connectWs() {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${proto}//${location.host}/ws/events`);
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "init") {
+          setCallState(msg.callState || "idle");
+          renderTasks(msg.tasks || [], msg.activeCount || 0);
+          renderTranscript(msg.transcript || []);
+          if (msg.settings) applySettings(msg.settings);
+        } else if (msg.type === "tasks_update") {
+          renderTasks(msg.tasks || [], msg.activeCount || 0);
+        } else if (msg.type === "transcript") {
+          appendTranscriptItem(msg);
+        } else if (msg.type === "call_state") {
+          setCallState(msg.state || "idle");
+        } else if (msg.type === "settings_update") {
+          applySettings(msg.settings);
+        } else if (msg.type === "error") {
+          appendTranscriptItem({ role: "assistant", text: "Error: " + msg.message });
+        }
+      };
+      ws.onclose = () => setTimeout(connectWs, 1500);
+    }
+
+    async function loadServerInfo() {
+      const res = await fetch("/api/server-info");
+      const data = await res.json();
+      $("lanUrlText").textContent = data.connectUrl;
+      $("qrImg").src = data.qrDataUrl;
+    }
+
+    async function startCall() {
+      $("callBtn").disabled = true;
+      try {
+        localStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          video: false,
+        });
+        pc = new RTCPeerConnection({ iceServers: [] });
+        for (const track of localStream.getAudioTracks()) {
+          pc.addTrack(track, localStream);
+        }
+        pc.ontrack = (ev) => {
+          const audio = $("remoteAudio");
+          audio.srcObject = ev.streams[0] || new MediaStream([ev.track]);
+          audio.play().catch(() => {});
+        };
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        const resp = await fetch("/api/webrtc/offer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sdp: offer.sdp, type: offer.type }),
+        });
+        const answer = await resp.json();
+        currentPeerId = answer.peerId;
+        await pc.setRemoteDescription({ type: answer.type, sdp: answer.sdp });
+        $("hangupBtn").disabled = false;
+        $("muteBtn").disabled = false;
+      } catch (err) {
+        alert("Could not start call: " + err.message);
+        await hangupCall();
+      }
+    }
+
+    async function hangupCall() {
+      if (currentPeerId) {
+        fetch(`/api/webrtc/hangup/${currentPeerId}`, { method: "POST" }).catch(() => {});
+        currentPeerId = null;
+      }
+      if (pc) {
+        pc.close();
+        pc = null;
+      }
+      if (localStream) {
+        for (const t of localStream.getTracks()) t.stop();
+        localStream = null;
+      }
+      muted = false;
+      $("muteBtn").textContent = "Mute Mic";
+      $("muteBtn").disabled = true;
+      $("hangupBtn").disabled = true;
+      $("callBtn").disabled = false;
+      setCallState("idle");
+    }
+
+    $("callBtn").onclick = startCall;
+    $("hangupBtn").onclick = hangupCall;
+    $("muteBtn").onclick = () => {
+      if (!localStream) return;
+      muted = !muted;
+      for (const t of localStream.getAudioTracks()) t.enabled = !muted;
+      $("muteBtn").textContent = muted ? "Unmute Mic" : "Mute Mic";
+    };
+
+    $("textPromptForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const input = $("textPromptInput");
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = "";
+      await fetch("/api/text-prompt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+    };
+
+    $("openSettingsBtn").onclick = () => $("settingsModal").classList.add("open");
+    $("closeSettingsBtn").onclick = () => $("settingsModal").classList.remove("open");
+
+    $("saveSettingsBtn").onclick = async () => {
+      await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          voice: $("setVoice").value,
+          sttLanguage: $("setLang").value,
+          orchestratorModel: $("setModel").value,
+          workspaceDir: $("setWorkspace").value,
+          vadRmsThreshold: Number($("setVadRms").value),
+          vadSilenceMs: Number($("setVadSilence").value),
+          bargeInRmsThreshold: Number($("setBargeRms").value),
+          echoGuardDuringTts: $("setEchoGuard").checked,
+        }),
+      });
+      $("settingsModal").classList.remove("open");
+    };
+
+    $("vocabForm").onsubmit = async (e) => {
+      e.preventDefault();
+      await fetch("/api/vocabulary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          word: $("vocabWord").value,
+          pronunciation: $("vocabPron").value,
+          variants: $("vocabVariants").value,
+          meaning: $("vocabMeaning").value,
+        }),
+      });
+      $("vocabForm").reset();
+    };
+
+    connectWs();
+    loadServerInfo();
+  </script>
+</body>
+</html>

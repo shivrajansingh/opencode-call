@@ -22,7 +22,7 @@ export function enforceSpeakableSummary(text: string, maxWords = 50): string {
     .trim();
 
   if (!cleaned) {
-    return "Done. Let me know what you would like next.";
+    return "";
   }
 
   const words = cleaned.split(" ");
@@ -199,7 +199,10 @@ export class OrchestratorManager {
     return String(json.choices?.[0]?.message?.content || "").trim();
   }
 
-  public async handleUserTranscript(rawTranscript: string) {
+  public async handleUserTranscript(
+    rawTranscript: string,
+    options?: { isStale?: () => boolean },
+  ) {
     const text = rawTranscript.trim();
     if (!text) return { action: "noop", reply: "" };
 
@@ -251,15 +254,19 @@ Return valid JSON:
         title: "Voice request",
         rewritten_prompt: text,
         target_task_id: "",
-        immediate_reply: "Got it, I started that task in the background.",
+        immediate_reply: "",
       };
+    }
+
+    if (options?.isStale?.()) {
+      return { action: "superseded", reply: "" };
     }
 
     const action = plan.action || "spawn_task";
     const title = String(plan.title || "Background task").trim().slice(0, 64);
     const rewritten = String(plan.rewritten_prompt || text).trim();
     const targetId = String(plan.target_task_id || "").trim();
-    let reply = enforceSpeakableSummary(plan.immediate_reply || "On it.");
+    const reply = plan.immediate_reply ? enforceSpeakableSummary(plan.immediate_reply) : "";
 
     this.recordTurn("user", text);
 
@@ -274,40 +281,35 @@ Return valid JSON:
 
     if (action === "spawn_task") {
       const task = this.spawnSubagent(title, text, rewritten);
-      this.recordTurn("assistant", reply);
-      await this.onSpeak(reply, task.taskId);
+      if (reply) {
+        this.recordTurn("assistant", reply);
+        await this.onSpeak(reply, task.taskId);
+      }
       return { action, taskId: task.taskId, rewrittenPrompt: rewritten, reply };
     }
 
     if (action === "stop_task") {
       const stopped = await this.stopMatching(targetId);
-      if (stopped.length === 0) {
-        reply = "There are no matching background tasks running right now.";
+      if (reply) {
+        this.recordTurn("assistant", reply);
+        await this.onSpeak(reply, targetId || "orchestrator");
       }
-      this.recordTurn("assistant", reply);
-      await this.onSpeak(reply, targetId || "orchestrator");
       return { action, stopped, reply };
     }
 
     if (action === "redirect_task") {
       const task = await this.redirectMatching(targetId, title, rewritten, text);
-      this.recordTurn("assistant", reply);
-      await this.onSpeak(reply, task.taskId);
+      if (reply) {
+        this.recordTurn("assistant", reply);
+        await this.onSpeak(reply, task.taskId);
+      }
       return { action, taskId: task.taskId, rewrittenPrompt: rewritten, reply };
     }
 
-    if (action === "status_check") {
-      const active = this.activeTasks();
-      if (active.length === 0 && /let me check|checking/i.test(reply)) {
-        const latest = this.listTasks()[0];
-        reply = latest
-          ? `No tasks are running right now. The last task, ${latest.title}, ${latest.status}.`
-          : "Nothing is running in the background right now.";
-      }
+    if (reply) {
+      this.recordTurn("assistant", reply);
+      await this.onSpeak(reply, "orchestrator");
     }
-
-    this.recordTurn("assistant", reply);
-    await this.onSpeak(reply, "orchestrator");
     return { action, reply };
   }
 

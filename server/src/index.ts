@@ -43,8 +43,9 @@ interface PeerSession {
   inbound: InboundVadPipeline | null;
   ttsAbort: AbortController | null;
   speakQueue: Array<{ text: string; sourceId: string; voice?: string }>;
-  speakingLoopRunning: boolean;
+  activeSpeakToken: symbol | null;
   generation: number;
+  utteranceGen: number;
 }
 
 const peers = new Map<string, PeerSession>();
@@ -83,28 +84,54 @@ function enqueueSpeech(
   text: string,
   sourceId: string,
   voice?: string,
+  replaceExisting = false,
 ): void {
   if (!text.trim()) return;
+  if (replaceExisting) {
+    interruptPlaybackOnly(session);
+  }
   session.speakQueue.push({ text: text.trim(), sourceId, voice: voice || session.voiceOverride });
-  if (!session.speakingLoopRunning) {
+  if (!session.activeSpeakToken) {
     void runSpeakLoop(session);
   }
 }
 
+function interruptPlaybackOnly(session: PeerSession): void {
+  session.generation += 1;
+  session.speakQueue.length = 0;
+  session.activeSpeakToken = null;
+  if (session.ttsAbort) {
+    session.ttsAbort.abort();
+    session.ttsAbort = null;
+  }
+  session.outbound.flush();
+}
+
 async function runSpeakLoop(session: PeerSession): Promise<void> {
-  session.speakingLoopRunning = true;
+  const myToken = Symbol("speak-loop");
+  session.activeSpeakToken = myToken;
   const startGen = session.generation;
   try {
-    while (session.speakQueue.length > 0 && session.generation === startGen) {
+    while (
+      session.speakQueue.length > 0 &&
+      session.generation === startGen &&
+      session.activeSpeakToken === myToken
+    ) {
       const next = session.speakQueue.shift();
       if (!next) break;
       await streamOneUtterance(session, next.text, startGen, next.voice);
     }
-    while (session.generation === startGen && session.outbound.queuedFrames > 0) {
+    while (
+      session.generation === startGen &&
+      session.activeSpeakToken === myToken &&
+      session.outbound.queuedFrames > 0
+    ) {
       await Bun.sleep(25);
     }
   } finally {
-    session.speakingLoopRunning = false;
+    if (session.activeSpeakToken === myToken) {
+      session.activeSpeakToken = null;
+    }
     if (session.generation === startGen) {
       session.outbound.setTtsActive(false);
       broadcast({ type: "call_state", state: peers.size > 0 ? "listening" : "idle" });
@@ -144,74 +171,41 @@ async function streamOneUtterance(
 }
 
 function triggerBargeIn(session: PeerSession): void {
-  const wasPlaying = session.outbound.isPlaying || session.speakingLoopRunning;
+  const wasPlaying = session.outbound.isPlaying || session.activeSpeakToken !== null;
   if (wasPlaying) {
     console.log(`[barge-in] peer=${session.peerId} aborting TTS & flushing audio`);
   }
-  session.generation += 1;
-  session.speakQueue.length = 0;
-  if (session.ttsAbort) {
-    session.ttsAbort.abort();
-    session.ttsAbort = null;
-  }
-  session.outbound.flush();
+  session.utteranceGen += 1;
+  interruptPlaybackOnly(session);
   broadcast({ type: "call_state", state: "barge_in" });
   if (wasPlaying) {
     sendPeerEvent(session, { type: "barge_in" });
   }
 }
 
-const WHISPER_NOISE_PHRASES = new Set([
-  "thank you",
-  "thanks",
-  "thank you very much",
-  "thanks for watching",
-  "thank you for watching",
-  "спасибо",
-  "obrigado",
-  "obrigada",
-  "gracias",
-  "merci",
-  "danke",
-  "bye",
-  "oh",
-  "uh",
-  "um",
-  "hmm",
-  "you",
-]);
-
-function isLikelyWhisperHallucination(text: string, payload: UtterancePayload): boolean {
-  const normalized = text
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]/gu, "")
-    .trim();
-  if (!normalized) return true;
-  if (WHISPER_NOISE_PHRASES.has(normalized) && payload.voicedMs < 480) {
-    return true;
-  }
-  // Single non-Latin/non-Devanagari word on a very short clip (e.g. Cyrillic/Portuguese phantom)
-  if (/[^\x00-\x7F\u0900-\u097F]/.test(normalized) && payload.voicedMs < 600) {
-    return true;
-  }
-  return false;
-}
-
 async function handleUtterance(session: PeerSession, payload: UtterancePayload): Promise<void> {
+  const myTurnGen = ++session.utteranceGen;
   broadcast({ type: "call_state", state: "thinking" });
   try {
     const rawText = await speech.transcribeWav(payload.wav);
     console.log(
       `[stt] peer=${session.peerId} mode=${session.mode} dur=${payload.durationMs}ms voiced=${payload.voicedMs}ms peakRms=${payload.peakRms} text=${JSON.stringify(rawText)}`,
     );
-    if (!rawText || isLikelyWhisperHallucination(rawText, payload)) {
-      console.log(`[stt-ignored] filtered empty/hallucinated clip: ${JSON.stringify(rawText)}`);
+    if (session.utteranceGen !== myTurnGen) {
+      console.log(`[stt-stale] dropped superseded/interrupted transcript: ${JSON.stringify(rawText)}`);
+      return;
+    }
+    if (!rawText.trim()) {
       broadcast({ type: "call_state", state: session.outbound.isPlaying ? "speaking" : "listening" });
       return;
     }
 
     if (session.mode === "client_bridge") {
       const cleaned = await orchestrator.normalizeTranscriptForClient(rawText);
+      if (session.utteranceGen !== myTurnGen) {
+        console.log(`[bridge-stale] dropped interrupted transcript: ${JSON.stringify(cleaned)}`);
+        return;
+      }
       console.log(`[bridge-stt] peer=${session.peerId} cleaned=${JSON.stringify(cleaned)}`);
       broadcast({
         type: "transcript",
@@ -230,7 +224,9 @@ async function handleUtterance(session: PeerSession, payload: UtterancePayload):
       return;
     }
 
-    const res = await orchestrator.handleUserTranscript(rawText);
+    const res = await orchestrator.handleUserTranscript(rawText, {
+      isStale: () => session.utteranceGen !== myTurnGen,
+    });
     console.log(`[orchestrator] action=${res.action} rewritten=${JSON.stringify(res.rewrittenPrompt || "")} reply=${JSON.stringify(res.reply || "")}`);
   } catch (err) {
     console.error("[utterance-error]", err);
@@ -263,7 +259,7 @@ async function handleDataChannelMessage(session: PeerSession, rawMsg: string | B
         sourceId: "opencode-android",
         timestamp: Date.now(),
       });
-      enqueueSpeech(session, spoken, "opencode-android", msg.voice);
+      enqueueSpeech(session, spoken, "opencode-android", msg.voice, true);
     } else if (msg.type === "engage" && msg.text) {
       const line = await orchestrator.generateEngagementLine(msg.text);
       console.log(`[bridge-engage] peer=${session.peerId} line=${JSON.stringify(line)}`);
@@ -332,8 +328,9 @@ async function createWebRtcAnswer(
     inbound: null,
     ttsAbort: null,
     speakQueue: [],
-    speakingLoopRunning: false,
+    activeSpeakToken: null,
     generation: 0,
+    utteranceGen: 0,
   };
   peers.set(peerId, session);
 

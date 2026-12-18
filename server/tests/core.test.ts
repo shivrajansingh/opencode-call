@@ -1,7 +1,14 @@
 import { expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { resolve } from "node:path";
-import { FRAME_SAMPLES_48K, StreamingResampler44to48, downsample48to16 } from "../src/audio";
+import {
+  FRAME_SAMPLES_48K,
+  HighPassFilter16k,
+  StreamingResampler44to48,
+  computeRms,
+  denoisePcm16,
+  downsample48to16,
+} from "../src/audio";
 import { ConfigStore } from "../src/config";
 import { enforceSpeakableSummary } from "../src/orchestrator";
 
@@ -57,4 +64,21 @@ test("ConfigStore manages settings and custom vocabulary CRUD", () => {
   } finally {
     rmSync(tmpFile, { force: true });
   }
+});
+
+test("HighPassFilter16k strips DC offset and denoisePcm16 attenuates noise floor", () => {
+  const hp = new HighPassFilter16k();
+  const dcSignal = new Int16Array(640).fill(5000);
+  const filtered = hp.process(dcSignal);
+  expect(Math.abs(filtered[filtered.length - 1]!)).toBeLessThan(100);
+
+  const mixed = new Int16Array(640);
+  for (let i = 0; i < 320; i++) mixed[i] = i % 2 === 0 ? 200 : -200;
+  for (let i = 320; i < 640; i++) mixed[i] = i % 2 === 0 ? 5000 : -5000;
+
+  const denoised = denoisePcm16(mixed, 250);
+  const noiseRms = computeRms(denoised.subarray(0, 280));
+  const speechRms = computeRms(denoised.subarray(340, 640));
+  expect(noiseRms).toBeLessThan(100);
+  expect(speechRms).toBeGreaterThan(4000);
 });

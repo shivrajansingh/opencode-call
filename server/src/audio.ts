@@ -92,6 +92,76 @@ export function computeRms(samples: Int16Array): number {
 }
 
 /**
+ * 1st-order 85 Hz high-pass filter at 16 kHz to strip DC bias, AC hum, and room rumble.
+ */
+export class HighPassFilter16k {
+  private readonly alpha = 0.967;
+  private prevIn = 0;
+  private prevOut = 0;
+
+  public reset(): void {
+    this.prevIn = 0;
+    this.prevOut = 0;
+  }
+
+  public process(samples: Int16Array): Int16Array {
+    const out = new Int16Array(samples.length);
+    for (let i = 0; i < samples.length; i++) {
+      const x = samples[i]!;
+      const y = this.alpha * (this.prevOut + x - this.prevIn);
+      this.prevIn = x;
+      this.prevOut = y;
+      out[i] = Math.max(-32768, Math.min(32767, Math.round(y)));
+    }
+    return out;
+  }
+}
+
+/**
+ * Soft-gates low-level ambient noise below `noiseFloorRms * 1.35` with smooth 20 ms ramps
+ * and normalizes quiet speech cleanly before sending the WAV clip to Whisper STT.
+ */
+export function denoisePcm16(pcm: Int16Array, noiseFloorRms: number): Int16Array {
+  if (pcm.length === 0) return pcm;
+  const blockSize = FRAME_SAMPLES_16K; // 20 ms @ 16 kHz
+  const gateThreshold = Math.max(220, noiseFloorRms * 1.35);
+  const out = new Int16Array(pcm.length);
+
+  // Pass 1: smooth block-based soft noise gate
+  let prevGain = 0.06;
+  let peak = 0;
+  for (let start = 0; start < pcm.length; start += blockSize) {
+    const end = Math.min(pcm.length, start + blockSize);
+    let sumSq = 0;
+    for (let i = start; i < end; i++) {
+      const s = pcm[i]!;
+      sumSq += s * s;
+    }
+    const blockRms = Math.sqrt(sumSq / (end - start));
+    const targetGain = blockRms >= gateThreshold ? 1.0 : 0.06;
+    const len = end - start;
+    for (let i = 0; i < len; i++) {
+      const t = (i + 1) / len;
+      const g = prevGain + (targetGain - prevGain) * t;
+      const val = Math.round(pcm[start + i]! * g);
+      out[start + i] = val;
+      const abs = Math.abs(val);
+      if (abs > peak) peak = abs;
+    }
+    prevGain = targetGain;
+  }
+
+  // Pass 2: gentle gain boost for quiet mic input without clipping
+  if (peak >= 800 && peak < 12000) {
+    const gain = Math.min(3.5, 18000 / peak);
+    for (let i = 0; i < out.length; i++) {
+      out[i] = Math.max(-32768, Math.min(32767, Math.round(out[i]! * gain)));
+    }
+  }
+  return out;
+}
+
+/**
  * Paces 20 ms Opus RTP packets onto a werift MediaStreamTrack and supports instant flush for barge-in.
  */
 export class OutboundAudioStream {
@@ -218,8 +288,10 @@ export interface InboundVadCallbacks {
  */
 export class InboundVadPipeline {
   private readonly decoder = new OpusScript(OUT_SAMPLE_RATE, 1, OpusScript.Application.VOIP);
-  private readonly preroll: Buffer[] = [];
-  private readonly speechChunks: Buffer[] = [];
+  private readonly highPass = new HighPassFilter16k();
+  private readonly preroll: Int16Array[] = [];
+  private readonly speechChunks: Int16Array[] = [];
+  private noiseFloorRms = 260;
   private inSpeech = false;
   private loudStreak = 0;
   private bargeStreak = 0;
@@ -262,10 +334,10 @@ export class InboundVadPipeline {
       decodedBuf.byteOffset,
       Math.floor(decodedBuf.byteLength / 2),
     );
-    const pcm16 = downsample48to16(pcm48);
-    if (pcm16.length === 0) return;
+    const raw16 = downsample48to16(pcm48);
+    if (raw16.length === 0) return;
 
-    const pcm16Buf = Buffer.from(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
+    const pcm16 = this.highPass.process(raw16);
     const frameMs = (pcm16.length / IN_SAMPLE_RATE) * 1000;
     const rms = computeRms(pcm16);
     const s = this.config.settings;
@@ -273,7 +345,7 @@ export class InboundVadPipeline {
     const playing = this.outbound.isPlaying;
 
     if (this.wasPlaying && !playing) {
-      this.cooldownUntilMs = now + 400;
+      this.cooldownUntilMs = now + 450;
     }
     this.wasPlaying = playing;
 
@@ -283,9 +355,15 @@ export class InboundVadPipeline {
       return;
     }
 
+    const adaptiveVadThreshold = Math.max(s.vadRmsThreshold, Math.round(this.noiseFloorRms * 2.4));
+    const adaptiveBargeThreshold = Math.max(
+      s.bargeInRmsThreshold,
+      Math.round(this.noiseFloorRms * 3.0),
+    );
+
     // Instant barge-in while TTS is active
     if (playing) {
-      if (rms >= s.bargeInRmsThreshold) {
+      if (rms >= adaptiveBargeThreshold) {
         this.bargeStreak += 1;
         if (this.bargeStreak >= s.bargeInMinFrames) {
           this.bargeStreak = 0;
@@ -295,7 +373,7 @@ export class InboundVadPipeline {
         this.bargeStreak = 0;
       }
       // Do not start normal low-threshold VAD capture on speaker bleed while TTS is actively playing
-      if (!this.inSpeech && rms < s.bargeInRmsThreshold) {
+      if (!this.inSpeech && rms < adaptiveBargeThreshold) {
         this.preroll.length = 0;
         this.loudStreak = 0;
         return;
@@ -304,15 +382,18 @@ export class InboundVadPipeline {
       this.bargeStreak = 0;
     }
 
-    if (!this.inSpeech && now < this.cooldownUntilMs && rms < s.bargeInRmsThreshold) {
+    if (!this.inSpeech && now < this.cooldownUntilMs && rms < adaptiveBargeThreshold) {
       this.preroll.length = 0;
       this.loudStreak = 0;
       return;
     }
 
-    const isLoud = rms >= s.vadRmsThreshold;
+    const isLoud = rms >= adaptiveVadThreshold;
     if (!this.inSpeech) {
-      this.preroll.push(pcm16Buf);
+      if (!playing && !isLoud) {
+        this.noiseFloorRms = Math.max(120, Math.min(3500, this.noiseFloorRms * 0.94 + rms * 0.06));
+      }
+      this.preroll.push(pcm16);
       if (this.preroll.length > 12) this.preroll.shift();
 
       if (isLoud) {
@@ -334,7 +415,7 @@ export class InboundVadPipeline {
       return;
     }
 
-    this.speechChunks.push(pcm16Buf);
+    this.speechChunks.push(pcm16);
     this.speechMs += frameMs;
     if (rms > this.peakRms) this.peakRms = rms;
     if (isLoud) {
@@ -349,10 +430,17 @@ export class InboundVadPipeline {
       this.loudStreak = 0;
       void this.callbacks.onSpeechState?.(false);
 
-      // Require >= 220 ms of actual voiced frames above threshold to prevent Whisper noise hallucinations
-      if (this.voicedMs >= 220 && this.speechChunks.length > 0) {
-        const totalBytes = Buffer.concat(this.speechChunks);
-        const wav = pcm16ToWavBytes(new Uint8Array(totalBytes), IN_SAMPLE_RATE, 1);
+      if (this.voicedMs >= 240 && this.speechChunks.length > 0) {
+        const totalLen = this.speechChunks.reduce((acc, c) => acc + c.length, 0);
+        const combined = new Int16Array(totalLen);
+        let offset = 0;
+        for (const chunk of this.speechChunks) {
+          combined.set(chunk, offset);
+          offset += chunk.length;
+        }
+        const denoised = denoisePcm16(combined, this.noiseFloorRms);
+        const wavBytes = new Uint8Array(denoised.buffer, denoised.byteOffset, denoised.byteLength);
+        const wav = pcm16ToWavBytes(wavBytes, IN_SAMPLE_RATE, 1);
         void this.callbacks.onUtterance({
           wav,
           durationMs: Math.round(this.speechMs),

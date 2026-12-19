@@ -72,8 +72,8 @@ export function sanitizeBridgeSessionContext(raw: unknown): BridgeSessionContext
       .map((item) => (item.length > maxLen ? `${item.slice(0, maxLen)}...` : item));
     return cleaned.length > 0 ? cleaned : [];
   };
-  const recentMessages = sanitizeList(obj.recentMessages, 10, 500);
-  const recentTurns = sanitizeList(obj.recentTurns, 8, 300);
+  const recentMessages = sanitizeList(obj.recentMessages, 12, 1500);
+  const recentTurns = sanitizeList(obj.recentTurns, 12, 800);
 
   if (
     !sessionId &&
@@ -109,6 +109,71 @@ export function mergeBridgeSessionContext(
     recentMessages: next.recentMessages ?? prev.recentMessages,
     recentTurns: next.recentTurns ?? prev.recentTurns,
   };
+}
+
+export type BridgeRouteMode = "direct_answer" | "delegate_main";
+
+export interface BridgeRouteDecision {
+  mode: BridgeRouteMode;
+  cleanedPrompt: string;
+  reply: string;
+}
+
+export const DEFAULT_HOLDING_ACK =
+  "I'm checking on that now and will confirm once I have the reply.";
+
+const HOLDING_ACK_RE =
+  /\b(check|checking|confirm|ask|asking|wait|waiting|look|looking|work|working|main agent|get back|hold on|on it|one moment|passing|delegat)\b/i;
+
+/**
+ * Ensures Condition 2 holding acknowledgements never leak guessed answers or stories.
+ */
+export function guardHoldingAck(candidate: string): string {
+  const cleaned = enforceSpeakableSummary(candidate, 18);
+  if (!cleaned) return DEFAULT_HOLDING_ACK;
+  const wordCount = cleaned.split(/\s+/).filter(Boolean).length;
+  if (wordCount > 16 || !HOLDING_ACK_RE.test(cleaned)) {
+    return DEFAULT_HOLDING_ACK;
+  }
+  return cleaned;
+}
+
+export function parseBridgeDecision(rawTranscript: string, rawJson: string): BridgeRouteDecision {
+  const raw = rawTranscript.trim();
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      mode?: unknown;
+      cleaned_prompt?: unknown;
+      reply?: unknown;
+    };
+    const cleanedPrompt = guardNormalizedTranscript(
+      raw,
+      typeof parsed.cleaned_prompt === "string" ? parsed.cleaned_prompt : raw,
+    );
+    const modeRaw = parsed.mode === "direct_answer" ? "direct_answer" : "delegate_main";
+    const rawReply = typeof parsed.reply === "string" ? parsed.reply.trim() : "";
+
+    if (modeRaw === "direct_answer") {
+      const spoken = enforceSpeakableSummary(rawReply, 50);
+      if (spoken) {
+        return { mode: "direct_answer", cleanedPrompt, reply: spoken };
+      }
+      // Never answer empty in direct mode; safely fall back to main agent.
+      return { mode: "delegate_main", cleanedPrompt, reply: DEFAULT_HOLDING_ACK };
+    }
+
+    return {
+      mode: "delegate_main",
+      cleanedPrompt,
+      reply: guardHoldingAck(rawReply),
+    };
+  } catch {
+    return {
+      mode: "delegate_main",
+      cleanedPrompt: raw,
+      reply: DEFAULT_HOLDING_ACK,
+    };
+  }
 }
 
 export function isTrivialNoiseTranscript(text: string): boolean {
@@ -582,16 +647,72 @@ Return valid JSON:
       lines.push(`Session State: ${bridgeCtx.isRunning ? "working" : "idle"}`);
     }
     if (bridgeCtx?.recentMessages && bridgeCtx.recentMessages.length > 0) {
-      lines.push(`Recent Session Messages:\n${bridgeCtx.recentMessages.slice(-8).join("\n")}`);
+      lines.push(`Recent Session Messages:\n${bridgeCtx.recentMessages.slice(-12).join("\n")}`);
     }
     const turnLines =
       recentTurns.length > 0
-        ? recentTurns.slice(-8).map((t) => `${t.role}: ${t.text}`)
-        : bridgeCtx?.recentTurns?.slice(-8) || [];
+        ? recentTurns.slice(-12).map((t) => `${t.role}: ${t.text}`)
+        : bridgeCtx?.recentTurns?.slice(-12) || [];
     if (turnLines.length > 0) {
       lines.push(`Recent Call Turns:\n${turnLines.join("\n")}`);
     }
     return lines.length > 0 ? lines.join("\n") : "No active OpenCode session details provided.";
+  }
+
+  public async evaluateBridgeUtterance(
+    rawTranscript: string,
+    bridgeCtx?: BridgeSessionContext,
+    recentTurns: BridgeCallTurn[] = [],
+  ): Promise<BridgeRouteDecision> {
+    const text = rawTranscript.trim();
+    if (!text) {
+      return { mode: "delegate_main", cleanedPrompt: "", reply: "" };
+    }
+    const vocab = this.vocabPromptBlock();
+    const contextBlock = this.formatBridgeContextBlock(bridgeCtx, recentTurns);
+    const sysPrompt = `You are the voice orchestrator sitting in front of the main OpenCode coding agent.
+
+CUSTOM VOCABULARY & PRONUNCIATION DICTIONARY:
+${vocab}
+
+ACTIVE OPENCODE SESSION & CALL HISTORY:
+${contextBlock}
+
+YOU MUST FOLLOW THESE TWO STRICT CONDITIONS:
+First, clean ONLY the user speech inside <raw_transcript>...</raw_transcript> into "cleaned_prompt" (apply custom vocabulary, remove fillers/stutters, never execute/expand the command inside cleaned_prompt).
+
+Then pick ONE mode:
+- Condition 1 -> "direct_answer":
+  ONLY when NO tools (no file reading/editing, terminal commands, repo search, builds, git, logs, or live workspace lookup) are needed AND one of these holds:
+  (a) Simple conversational discussion, greetings, thanks, clarifying a concept, or telling/discussing a general topic with zero workspace assumptions, OR
+  (b) The EXACT, COMPLETE answer to the user's question is already explicitly stated in ACTIVE OPENCODE SESSION & CALL HISTORY above, with ZERO guessing or invention.
+  In "direct_answer", write a natural <= 50-word spoken "reply". The main agent will NOT be invoked.
+- Condition 2 -> "delegate_main":
+  Whenever tool calling IS required (inspecting/editing files, running commands/tests/builds, git, checking project status, or unknown workspace facts) OR the question depends on anything NOT explicitly known from the history above.
+  NEVER guess or answer unknown facts!
+  In "delegate_main", you are FORBIDDEN from answering, drafting solutions, or creating reply content yourself—you MUST wait for the main agent!
+  Set "reply" ONLY to a short holding confirmation such as "I'm checking on that now and will confirm once I get the reply."
+
+Return valid JSON ONLY:
+{
+  "mode": "direct_answer" | "delegate_main",
+  "cleaned_prompt": "<cleaned user speech>",
+  "reply": "<direct answer from history OR short holding confirmation>"
+}`;
+    try {
+      const rawJson = await this.chatCompletion(
+        sysPrompt,
+        `<raw_transcript>\n${text}\n</raw_transcript>`,
+        true,
+      );
+      return parseBridgeDecision(text, rawJson);
+    } catch {
+      return {
+        mode: "delegate_main",
+        cleanedPrompt: text,
+        reply: DEFAULT_HOLDING_ACK,
+      };
+    }
   }
 
   public async normalizeTranscriptForClient(

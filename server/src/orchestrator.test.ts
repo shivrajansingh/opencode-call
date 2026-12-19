@@ -1,12 +1,68 @@
 import { describe, expect, test } from "bun:test";
 import { ConfigStore } from "./config";
 import {
+  DEFAULT_HOLDING_ACK,
   OrchestratorManager,
+  guardHoldingAck,
   guardNormalizedTranscript,
   isTrivialNoiseTranscript,
   mergeBridgeSessionContext,
+  parseBridgeDecision,
   sanitizeBridgeSessionContext,
 } from "./orchestrator";
+
+describe("bridge condition 1 & condition 2 router", () => {
+  test("accepts Condition 1 direct_answer when answer comes from history without guessing", () => {
+    const decision = parseBridgeDecision(
+      "uh what was the boy's name in that story",
+      JSON.stringify({
+        mode: "direct_answer",
+        cleaned_prompt: "What was the boy's name in that story?",
+        reply: "The boy's name in the story was Aarav.",
+      }),
+    );
+
+    expect(decision).toEqual({
+      mode: "direct_answer",
+      cleanedPrompt: "What was the boy's name in that story?",
+      reply: "The boy's name in the story was Aarav.",
+    });
+  });
+
+  test("falls back to Condition 2 delegate_main if direct_answer reply is empty", () => {
+    const decision = parseBridgeDecision(
+      "Check the server port",
+      JSON.stringify({
+        mode: "direct_answer",
+        cleaned_prompt: "Check the server port",
+        reply: "",
+      }),
+    );
+
+    expect(decision.mode).toBe("delegate_main");
+    expect(decision.reply).toBe(DEFAULT_HOLDING_ACK);
+  });
+
+  test("blocks speculative stories/answers in Condition 2 holding acknowledgements", () => {
+    expect(guardHoldingAck("I'm checking on that now and will confirm.")).toBe(
+      "I'm checking on that now and will confirm.",
+    );
+    expect(
+      guardHoldingAck("Once upon a time in a small village there lived a young boy named Aryan."),
+    ).toBe(DEFAULT_HOLDING_ACK);
+
+    const leaked = parseBridgeDecision(
+      "Tell me a story or check workspace files",
+      JSON.stringify({
+        mode: "delegate_main",
+        cleaned_prompt: "Tell me a story or check workspace files",
+        reply: "In a quiet village there lived a boy named Aryan who loved stars.",
+      }),
+    );
+    expect(leaked.mode).toBe("delegate_main");
+    expect(leaked.reply).toBe(DEFAULT_HOLDING_ACK);
+  });
+});
 
 describe("bridge transcript guards", () => {
   test("ignores 1-char and punctuation-only STT noise while preserving short words", () => {

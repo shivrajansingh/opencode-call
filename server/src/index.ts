@@ -249,11 +249,12 @@ function handleUtterance(session: PeerSession, payload: UtterancePayload): void 
       }
 
       if (session.mode === "client_bridge") {
-        const cleaned = await orchestrator.normalizeTranscriptForClient(
+        const decision = await orchestrator.evaluateBridgeUtterance(
           rawText,
           session.bridgeSessionContext,
           session.bridgeTurns,
         );
+        const cleaned = decision.cleanedPrompt;
         if (session.bargeInGen !== capturedBargeGen) {
           console.log(`[bridge-stale] dropped pre-barge-in transcript: ${JSON.stringify(cleaned)}`);
           return;
@@ -263,21 +264,65 @@ function handleUtterance(session: PeerSession, payload: UtterancePayload): void 
           return;
         }
         recordBridgeTurn(session, "user", cleaned);
+
+        if (decision.mode === "direct_answer") {
+          recordBridgeTurn(session, "assistant", decision.reply);
+          console.log(
+            `[bridge-direct] peer=${session.peerId} session=${session.bridgeSessionContext?.sessionId || "none"} cleaned=${JSON.stringify(cleaned)} reply=${JSON.stringify(decision.reply)}`,
+          );
+          broadcast({
+            type: "transcript",
+            role: "user",
+            rawText,
+            rewrittenPrompt: cleaned,
+            action: "direct_answer",
+            timestamp: Date.now(),
+          });
+          broadcast({
+            type: "transcript",
+            role: "assistant",
+            text: decision.reply,
+            sourceId: "orchestrator-direct",
+            timestamp: Date.now(),
+          });
+          sendPeerEvent(session, {
+            type: "bridge_direct_reply",
+            rawText,
+            cleanedText: cleaned,
+            text: decision.reply,
+          });
+          enqueueSpeech(session, decision.reply, "orchestrator-direct", undefined, true);
+          return;
+        }
+
         console.log(
-          `[bridge-stt] peer=${session.peerId} session=${session.bridgeSessionContext?.sessionId || "none"} cleaned=${JSON.stringify(cleaned)}`,
+          `[bridge-delegate] peer=${session.peerId} session=${session.bridgeSessionContext?.sessionId || "none"} cleaned=${JSON.stringify(cleaned)} ack=${JSON.stringify(decision.reply)}`,
         );
         broadcast({
           type: "transcript",
           role: "user",
           rawText,
           rewrittenPrompt: cleaned,
-          action: "client_bridge",
+          action: "delegate_main",
           timestamp: Date.now(),
         });
+        if (decision.reply) {
+          recordBridgeTurn(session, "assistant", decision.reply);
+          sendPeerEvent(session, { type: "engagement_text", text: decision.reply });
+          broadcast({
+            type: "transcript",
+            role: "assistant",
+            text: decision.reply,
+            sourceId: "orchestrator-ack",
+            timestamp: Date.now(),
+          });
+          enqueueSpeech(session, decision.reply, "orchestrator-ack");
+        }
         sendPeerEvent(session, {
           type: "user_transcript",
           text: cleaned,
           rawText,
+          delegate: true,
         });
         broadcast({ type: "call_state", state: "listening" });
         return;

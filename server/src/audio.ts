@@ -282,11 +282,62 @@ export class OutboundAudioStream {
   }
 }
 
+export interface RecentSpokenEntry {
+  text: string;
+  at: number;
+}
+
+function normalizeWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/**
+ * Detects when the server's own spoken TTS audio leaked back into the mic
+ * during or right after playback so the agent never triggers itself in a loop.
+ */
+export function isSelfEchoTranscript(
+  transcript: string,
+  recentSpoken: RecentSpokenEntry[],
+  nearTts: boolean,
+  now = Date.now(),
+): boolean {
+  if (!nearTts) return false;
+  const candWords = normalizeWords(transcript);
+  if (candWords.length < 2) return false;
+  const candJoined = candWords.join(" ");
+
+  for (const entry of recentSpoken) {
+    if (now - entry.at > 12000) continue;
+    const spokenWords = normalizeWords(entry.text);
+    if (spokenWords.length === 0) continue;
+    const spokenJoined = spokenWords.join(" ");
+
+    if (candJoined.length >= 6 && spokenJoined.includes(candJoined)) {
+      return true;
+    }
+
+    const spokenSet = new Set(spokenWords);
+    let matches = 0;
+    for (const w of candWords) {
+      if (spokenSet.has(w)) matches += 1;
+    }
+    if (matches >= 2 && matches / candWords.length >= 0.6) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface UtterancePayload {
   wav: Uint8Array;
   durationMs: number;
   voicedMs: number;
   peakRms: number;
+  nearTts: boolean;
 }
 
 export interface InboundVadCallbacks {
@@ -312,7 +363,9 @@ export class InboundVadPipeline {
   private speechMs = 0;
   private voicedMs = 0;
   private peakRms = 0;
+  private nearTts = false;
   private wasPlaying = false;
+  private lastPlayingAtMs = 0;
   private cooldownUntilMs = 0;
   private closed = false;
 
@@ -356,9 +409,12 @@ export class InboundVadPipeline {
     const s = this.config.settings;
     const now = Date.now();
     const playing = this.outbound.isPlaying;
+    if (playing) {
+      this.lastPlayingAtMs = now;
+    }
 
     if (this.wasPlaying && !playing) {
-      this.cooldownUntilMs = now + 450;
+      this.cooldownUntilMs = now + 550;
     }
     this.wasPlaying = playing;
 
@@ -372,7 +428,7 @@ export class InboundVadPipeline {
     const keepSpeechThreshold = Math.max(320, Math.round(adaptiveVadThreshold * 0.45));
     const adaptiveBargeThreshold = Math.max(
       s.bargeInRmsThreshold,
-      Math.round(this.noiseFloorRms * 2.8),
+      Math.round(this.noiseFloorRms * 3.0),
     );
 
     // Instant barge-in while TTS is active
@@ -388,20 +444,23 @@ export class InboundVadPipeline {
       } else {
         this.bargeStreak = 0;
       }
-      // Keep rolling pre-roll even during TTS so barge-in captures the first syllable cleanly
-      if (!this.inSpeech && !bargedInNow && rms < adaptiveBargeThreshold) {
-        this.preroll.push(pcm16);
-        if (this.preroll.length > 22) this.preroll.shift();
-        this.loudStreak = 0;
+      // Do not buffer speaker-bleed audio into pre-roll while TTS is actively playing
+      if (!this.inSpeech && !bargedInNow) {
+        if (rms < adaptiveBargeThreshold) {
+          this.preroll.length = 0;
+          this.loudStreak = 0;
+        } else {
+          this.preroll.push(pcm16);
+          if (this.preroll.length > 8) this.preroll.shift();
+        }
         return;
       }
     } else {
       this.bargeStreak = 0;
     }
 
-    if (!this.inSpeech && !bargedInNow && now < this.cooldownUntilMs && rms < adaptiveBargeThreshold) {
-      this.preroll.push(pcm16);
-      if (this.preroll.length > 22) this.preroll.shift();
+    if (!this.inSpeech && !bargedInNow && now < this.cooldownUntilMs) {
+      this.preroll.length = 0;
       this.loudStreak = 0;
       return;
     }
@@ -429,6 +488,7 @@ export class InboundVadPipeline {
           this.speechMs = this.preroll.length * frameMs;
           this.voicedMs = Math.max(this.loudStreak, 1) * frameMs;
           this.peakRms = rms;
+          this.nearTts = playing || now - this.lastPlayingAtMs < 3500;
           this.speechChunks.length = 0;
           this.speechChunks.push(...this.preroll);
           this.preroll.length = 0;
@@ -471,6 +531,7 @@ export class InboundVadPipeline {
           durationMs: Math.round(this.speechMs),
           voicedMs: Math.round(this.voicedMs),
           peakRms: Math.round(this.peakRms),
+          nearTts: this.nearTts,
         });
       }
 
@@ -479,6 +540,7 @@ export class InboundVadPipeline {
       this.speechMs = 0;
       this.voicedMs = 0;
       this.peakRms = 0;
+      this.nearTts = false;
     }
   }
 }

@@ -482,12 +482,17 @@ RULES:
   }
 
   public async generateEngagementLine(userPrompt: string): Promise<string> {
-    const sysPrompt = `You are on a live voice call. Produce ONE brief spoken acknowledgement (5 to 14 words) telling the caller you are starting or checking their request right now. Plain spoken words only, no markdown, no paths, no URLs.`;
+    const sysPrompt = `You are on a live voice call.
+- If the user message is only a short greeting, acknowledgement, or casual remark (like "hello", "hi", "thanks", "okay"), return exactly SKIP so the main assistant reply speaks once without a duplicate filler.
+- Otherwise, produce ONE brief, specific spoken line (5 to 14 words) referencing the exact task or topic they asked about (or ask one short clarifying question if vague).
+- NEVER say generic boilerplate like "I am checking on the request right now" or "Got it, checking that right now".
+- Plain spoken words only, no markdown, no paths, no URLs.`;
     try {
       const line = await this.chatCompletion(sysPrompt, userPrompt, false);
+      if (!line || line.trim().toUpperCase() === "SKIP") return "";
       return enforceSpeakableSummary(line, 20);
     } catch {
-      return "Got it, checking that right now.";
+      return "";
     }
   }
 

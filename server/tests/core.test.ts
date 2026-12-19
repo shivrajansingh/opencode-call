@@ -8,6 +8,7 @@ import {
   computeRms,
   denoisePcm16,
   downsample48to16,
+  isSelfEchoTranscript,
 } from "../src/audio";
 import { ConfigStore } from "../src/config";
 import { enforceSpeakableSummary } from "../src/orchestrator";
@@ -82,4 +83,12 @@ test("HighPassFilter16k strips DC offset and denoisePcm16 attenuates noise floor
   const speechRms = computeRms(denoised.subarray(1600, 2240));
   expect(speechRms / Math.max(1, noiseRms)).toBeGreaterThan(60);
   expect(speechRms).toBeGreaterThan(15000);
+});
+
+test("isSelfEchoTranscript filters agent TTS echo near playback without blocking genuine user speech", () => {
+  const now = 1_000_000;
+  const recent = [{ text: "Hi! How can I help you today?", at: now - 500 }];
+  expect(isSelfEchoTranscript("Hi, how can", recent, true, now)).toBe(true);
+  expect(isSelfEchoTranscript("Check git status", recent, true, now)).toBe(false);
+  expect(isSelfEchoTranscript("Hi, how can", recent, false, now)).toBe(false);
 });

@@ -129,8 +129,8 @@ export class ConfigStore {
       workspaceDir: PROJECT_ROOT,
       vadRmsThreshold: 850,
       vadSilenceMs: 950,
-      bargeInRmsThreshold: 1500,
-      bargeInMinFrames: 3,
+      bargeInRmsThreshold: 2200,
+      bargeInMinFrames: 5,
       echoGuardDuringTts: false,
       customVocabulary: [],
     };

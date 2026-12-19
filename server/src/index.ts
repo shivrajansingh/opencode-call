@@ -2,7 +2,13 @@ import { resolve } from "node:path";
 import type { ServerWebSocket } from "bun";
 import QRCode from "qrcode";
 import { RTCPeerConnection, type RTCDataChannel, useOPUS } from "werift";
-import { InboundVadPipeline, OutboundAudioStream, type UtterancePayload } from "./audio";
+import {
+  InboundVadPipeline,
+  OutboundAudioStream,
+  type RecentSpokenEntry,
+  type UtterancePayload,
+  isSelfEchoTranscript,
+} from "./audio";
 import { ConfigStore, HEYGEN_VOICES, getLocalLanIp } from "./config";
 import { OrchestratorManager } from "./orchestrator";
 import { SpeechService } from "./speech";
@@ -43,6 +49,7 @@ interface PeerSession {
   inbound: InboundVadPipeline | null;
   ttsAbort: AbortController | null;
   speakQueue: Array<{ text: string; sourceId: string; voice?: string }>;
+  recentSpoken: RecentSpokenEntry[];
   activeSpeakToken: symbol | null;
   generation: number;
   bargeInGen: number;
@@ -87,11 +94,15 @@ function enqueueSpeech(
   voice?: string,
   replaceExisting = false,
 ): void {
-  if (!text.trim()) return;
+  const trimmed = text.trim();
+  if (!trimmed) return;
   if (replaceExisting) {
     interruptPlaybackOnly(session);
   }
-  session.speakQueue.push({ text: text.trim(), sourceId, voice: voice || session.voiceOverride });
+  const now = Date.now();
+  session.recentSpoken.push({ text: trimmed, at: now });
+  session.recentSpoken = session.recentSpoken.filter((e) => now - e.at <= 15000);
+  session.speakQueue.push({ text: trimmed, sourceId, voice: voice || session.voiceOverride });
   if (!session.activeSpeakToken) {
     void runSpeakLoop(session);
   }
@@ -209,6 +220,11 @@ function handleUtterance(session: PeerSession, payload: UtterancePayload): void 
         broadcast({ type: "call_state", state: session.outbound.isPlaying ? "speaking" : "listening" });
         return;
       }
+      if (isSelfEchoTranscript(rawText, session.recentSpoken, payload.nearTts)) {
+        console.log(`[stt-self-echo] ignored agent speech echo: ${JSON.stringify(rawText)}`);
+        broadcast({ type: "call_state", state: session.outbound.isPlaying ? "speaking" : "listening" });
+        return;
+      }
 
       if (session.mode === "client_bridge") {
         const cleaned = await orchestrator.normalizeTranscriptForClient(rawText);
@@ -273,6 +289,7 @@ async function handleDataChannelMessage(session: PeerSession, rawMsg: string | B
       enqueueSpeech(session, spoken, "opencode-android", msg.voice, true);
     } else if (msg.type === "engage" && msg.text) {
       const line = await orchestrator.generateEngagementLine(msg.text);
+      if (!line.trim()) return;
       console.log(`[bridge-engage] peer=${session.peerId} line=${JSON.stringify(line)}`);
       sendPeerEvent(session, { type: "engagement_text", text: line });
       broadcast({
@@ -339,6 +356,7 @@ async function createWebRtcAnswer(
     inbound: null,
     ttsAbort: null,
     speakQueue: [],
+    recentSpoken: [],
     activeSpeakToken: null,
     generation: 0,
     bargeInGen: 0,
@@ -532,6 +550,9 @@ const server = Bun.serve({
       let generatedHeader: string | null = null;
       if (newGeneration) {
         textToSpeak = await orchestrator.generateEngagementLine(input);
+        if (!textToSpeak) {
+          return new Response(null, { status: 204, headers: { "Access-Control-Allow-Origin": "*" } });
+        }
         generatedHeader = Buffer.from(textToSpeak, "utf8").toString("base64");
       }
       const wavBytes = await speech.synthesizeWav24k(textToSpeak, voice);

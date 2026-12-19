@@ -45,7 +45,8 @@ interface PeerSession {
   speakQueue: Array<{ text: string; sourceId: string; voice?: string }>;
   activeSpeakToken: symbol | null;
   generation: number;
-  utteranceGen: number;
+  bargeInGen: number;
+  utteranceChain: Promise<void>;
 }
 
 const peers = new Map<string, PeerSession>();
@@ -175,7 +176,7 @@ function triggerBargeIn(session: PeerSession): void {
   if (wasPlaying) {
     console.log(`[barge-in] peer=${session.peerId} aborting TTS & flushing audio`);
   }
-  session.utteranceGen += 1;
+  session.bargeInGen += 1;
   interruptPlaybackOnly(session);
   broadcast({ type: "call_state", state: "barge_in" });
   if (wasPlaying) {
@@ -183,59 +184,69 @@ function triggerBargeIn(session: PeerSession): void {
   }
 }
 
-async function handleUtterance(session: PeerSession, payload: UtterancePayload): Promise<void> {
-  const myTurnGen = ++session.utteranceGen;
-  broadcast({ type: "call_state", state: "thinking" });
-  try {
-    const rawText = await speech.transcribeWav(payload.wav);
-    console.log(
-      `[stt] peer=${session.peerId} mode=${session.mode} dur=${payload.durationMs}ms voiced=${payload.voicedMs}ms peakRms=${payload.peakRms} text=${JSON.stringify(rawText)}`,
-    );
-    if (session.utteranceGen !== myTurnGen) {
-      console.log(`[stt-stale] dropped superseded/interrupted transcript: ${JSON.stringify(rawText)}`);
-      return;
-    }
-    if (!rawText.trim()) {
-      broadcast({ type: "call_state", state: session.outbound.isPlaying ? "speaking" : "listening" });
-      return;
-    }
-
-    if (session.mode === "client_bridge") {
-      const cleaned = await orchestrator.normalizeTranscriptForClient(rawText);
-      if (session.utteranceGen !== myTurnGen) {
-        console.log(`[bridge-stale] dropped interrupted transcript: ${JSON.stringify(cleaned)}`);
+function handleUtterance(session: PeerSession, payload: UtterancePayload): void {
+  const capturedBargeGen = session.bargeInGen;
+  // Transcribe immediately in parallel without risking an unhandled rejection,
+  // while serializing orchestration/delivery in arrival order.
+  const sttPromise = speech.transcribeWav(payload.wav).then(
+    (text) => ({ ok: true as const, text }),
+    (err) => ({ ok: false as const, err }),
+  );
+  session.utteranceChain = session.utteranceChain.then(async () => {
+    broadcast({ type: "call_state", state: "thinking" });
+    try {
+      const sttRes = await sttPromise;
+      if (!sttRes.ok) throw sttRes.err;
+      const rawText = sttRes.text;
+      console.log(
+        `[stt] peer=${session.peerId} mode=${session.mode} dur=${payload.durationMs}ms voiced=${payload.voicedMs}ms peakRms=${payload.peakRms} text=${JSON.stringify(rawText)}`,
+      );
+      if (session.bargeInGen !== capturedBargeGen) {
+        console.log(`[stt-stale] dropped pre-barge-in transcript: ${JSON.stringify(rawText)}`);
         return;
       }
-      console.log(`[bridge-stt] peer=${session.peerId} cleaned=${JSON.stringify(cleaned)}`);
-      broadcast({
-        type: "transcript",
-        role: "user",
-        rawText,
-        rewrittenPrompt: cleaned,
-        action: "client_bridge",
-        timestamp: Date.now(),
-      });
-      sendPeerEvent(session, {
-        type: "user_transcript",
-        text: cleaned,
-        rawText,
-      });
-      broadcast({ type: "call_state", state: "listening" });
-      return;
-    }
+      if (!rawText.trim()) {
+        broadcast({ type: "call_state", state: session.outbound.isPlaying ? "speaking" : "listening" });
+        return;
+      }
 
-    const res = await orchestrator.handleUserTranscript(rawText, {
-      isStale: () => session.utteranceGen !== myTurnGen,
-    });
-    console.log(`[orchestrator] action=${res.action} rewritten=${JSON.stringify(res.rewrittenPrompt || "")} reply=${JSON.stringify(res.reply || "")}`);
-  } catch (err) {
-    console.error("[utterance-error]", err);
-    broadcast({
-      type: "error",
-      message: err instanceof Error ? err.message : "STT or orchestration failed",
-    });
-    broadcast({ type: "call_state", state: peers.size > 0 ? "listening" : "idle" });
-  }
+      if (session.mode === "client_bridge") {
+        const cleaned = await orchestrator.normalizeTranscriptForClient(rawText);
+        if (session.bargeInGen !== capturedBargeGen) {
+          console.log(`[bridge-stale] dropped pre-barge-in transcript: ${JSON.stringify(cleaned)}`);
+          return;
+        }
+        console.log(`[bridge-stt] peer=${session.peerId} cleaned=${JSON.stringify(cleaned)}`);
+        broadcast({
+          type: "transcript",
+          role: "user",
+          rawText,
+          rewrittenPrompt: cleaned,
+          action: "client_bridge",
+          timestamp: Date.now(),
+        });
+        sendPeerEvent(session, {
+          type: "user_transcript",
+          text: cleaned,
+          rawText,
+        });
+        broadcast({ type: "call_state", state: "listening" });
+        return;
+      }
+
+      const res = await orchestrator.handleUserTranscript(rawText, {
+        isStale: () => session.bargeInGen !== capturedBargeGen,
+      });
+      console.log(`[orchestrator] action=${res.action} rewritten=${JSON.stringify(res.rewrittenPrompt || "")} reply=${JSON.stringify(res.reply || "")}`);
+    } catch (err) {
+      console.error("[utterance-error]", err);
+      broadcast({
+        type: "error",
+        message: err instanceof Error ? err.message : "STT or orchestration failed",
+      });
+      broadcast({ type: "call_state", state: peers.size > 0 ? "listening" : "idle" });
+    }
+  });
 }
 
 async function handleDataChannelMessage(session: PeerSession, rawMsg: string | Buffer): Promise<void> {
@@ -330,7 +341,8 @@ async function createWebRtcAnswer(
     speakQueue: [],
     activeSpeakToken: null,
     generation: 0,
-    utteranceGen: 0,
+    bargeInGen: 0,
+    utteranceChain: Promise.resolve(),
   };
   peers.set(peerId, session);
 

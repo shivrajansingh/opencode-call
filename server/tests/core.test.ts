@@ -72,13 +72,14 @@ test("HighPassFilter16k strips DC offset and denoisePcm16 attenuates noise floor
   const filtered = hp.process(dcSignal);
   expect(Math.abs(filtered[filtered.length - 1]!)).toBeLessThan(100);
 
-  const mixed = new Int16Array(640);
-  for (let i = 0; i < 320; i++) mixed[i] = i % 2 === 0 ? 200 : -200;
-  for (let i = 320; i < 640; i++) mixed[i] = i % 2 === 0 ? 5000 : -5000;
+  // 1600 quiet noise samples (100 ms) followed by 640 speech samples (40 ms)
+  const mixed = new Int16Array(2240);
+  for (let i = 0; i < 1600; i++) mixed[i] = i % 2 === 0 ? 200 : -200;
+  for (let i = 1600; i < 2240; i++) mixed[i] = i % 2 === 0 ? 5000 : -5000;
 
   const denoised = denoisePcm16(mixed, 250);
-  const noiseRms = computeRms(denoised.subarray(0, 280));
-  const speechRms = computeRms(denoised.subarray(340, 640));
-  expect(noiseRms).toBeLessThan(100);
-  expect(speechRms).toBeGreaterThan(4000);
+  const noiseRms = computeRms(denoised.subarray(0, 640));
+  const speechRms = computeRms(denoised.subarray(1600, 2240));
+  expect(speechRms / Math.max(1, noiseRms)).toBeGreaterThan(60);
+  expect(speechRms).toBeGreaterThan(15000);
 });

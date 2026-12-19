@@ -99,6 +99,8 @@ export class ConfigStore {
     const fileEnv = loadEnvFromProjectRoot();
     this.openrouterKey = (process.env.OPENROUTER_KEY || fileEnv.OPENROUTER_KEY || "").trim();
     this.opencodeGoKey = (
+      process.env.OPENCODE_API ||
+      fileEnv.OPENCODE_API ||
       process.env.OPENCODE_API_KEY ||
       fileEnv.OPENCODE_API_KEY ||
       loadOpencodeGoAuthKey()
@@ -119,6 +121,13 @@ export class ConfigStore {
       "openai/gpt-4o-mini"
     ).trim();
     this.settings = this.loadSettings(defaultModel);
+    const opencodeModel = (process.env.OPENCODE_MODEL || fileEnv.OPENCODE_MODEL || "").trim();
+    if (opencodeModel) {
+      const bareModel = opencodeModel.startsWith("opencode-go/")
+        ? opencodeModel.slice("opencode-go/".length)
+        : opencodeModel;
+      this.settings.orchestratorModel = `opencode-go/${bareModel}`;
+    }
   }
 
   private defaultSettings(defaultModel: string): AppSettings {

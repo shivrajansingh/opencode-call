@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { rmSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   FRAME_SAMPLES_48K,
@@ -110,6 +110,35 @@ test("echo guard during TTS is enabled by default", () => {
     const store = new ConfigStore(tmpFile);
     expect(store.settings.echoGuardDuringTts).toBe(true);
   } finally {
+    rmSync(tmpFile, { force: true });
+  }
+});
+
+test("OPENCODE_API and OPENCODE_MODEL configure the OpenCode Go LLM target", () => {
+  const tmpFile = resolve(import.meta.dir, "tmp-settings-opencode.json");
+  const prevApi = process.env.OPENCODE_API;
+  const prevModel = process.env.OPENCODE_MODEL;
+  rmSync(tmpFile, { force: true });
+  try {
+    writeFileSync(tmpFile, JSON.stringify({ orchestratorModel: "openai/gpt-4o-mini" }), "utf8");
+    process.env.OPENCODE_API = "test-opencode-key";
+    process.env.OPENCODE_MODEL = "deepseek-v4.1-flash";
+    const store = new ConfigStore(tmpFile);
+    expect(store.settings.orchestratorModel).toBe("opencode-go/deepseek-v4.1-flash");
+    const target = store.resolveOrchestratorTarget();
+    expect(target.provider).toBe("opencode-go");
+    expect(target.model).toBe("deepseek-v4.1-flash");
+    expect(target.apiKey).toBe("test-opencode-key");
+
+    process.env.OPENCODE_MODEL = "opencode-go/mimo-v2.6-flash";
+    const prefixed = new ConfigStore(tmpFile);
+    expect(prefixed.settings.orchestratorModel).toBe("opencode-go/mimo-v2.6-flash");
+    expect(prefixed.resolveOrchestratorTarget().model).toBe("mimo-v2.6-flash");
+  } finally {
+    if (prevApi === undefined) delete process.env.OPENCODE_API;
+    else process.env.OPENCODE_API = prevApi;
+    if (prevModel === undefined) delete process.env.OPENCODE_MODEL;
+    else process.env.OPENCODE_MODEL = prevModel;
     rmSync(tmpFile, { force: true });
   }
 });

@@ -321,7 +321,7 @@ export class OrchestratorManager {
     if (!target.apiKey) {
       throw new Error(
         target.provider === "opencode-go"
-          ? "OpenCode Go API key is not configured"
+          ? "OPENCODE_API is not configured for OpenCode Go"
           : "OPENROUTER_KEY is not configured",
       );
     }

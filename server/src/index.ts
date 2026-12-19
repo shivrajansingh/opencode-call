@@ -15,6 +15,7 @@ import {
   type BridgeCallTurn,
   type BridgeSessionContext,
   OrchestratorManager,
+  fallbackSpeakableText,
   isLikelySttHallucination,
   isTrivialNoiseTranscript,
   mergeBridgeSessionContext,
@@ -400,7 +401,7 @@ async function handleDataChannelMessage(session: PeerSession, rawMsg: string | B
       return;
     }
     if (msg.type === "speak" && msg.text) {
-      const spoken =
+      const rawSpoken =
         msg.summarize === false
           ? msg.text.trim()
           : await orchestrator.prepareTextForSpeech(
@@ -408,7 +409,9 @@ async function handleDataChannelMessage(session: PeerSession, rawMsg: string | B
               session.bridgeSessionContext,
               session.bridgeTurns,
             );
+      const spoken = rawSpoken || fallbackSpeakableText(msg.text);
       console.log(`[bridge-speak] peer=${session.peerId} text=${JSON.stringify(spoken)}`);
+      if (!spoken) return;
       recordBridgeTurn(session, "assistant", spoken);
       broadcast({
         type: "transcript",

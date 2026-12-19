@@ -4,8 +4,27 @@ import type { ConfigStore } from "./config";
 const URL_RE = /https?:\/\/\S+|www\.\S+/gi;
 const ABS_PATH_RE = /(?:~|\/|[A-Za-z]:\\)(?:[\w.\-]+[/\\])+[\w.\-]*/g;
 const REL_PATH_RE = /\b[\w\-]+(?:\/[\w.\-]+)+\b/g;
-const HASH_RE = /\b[0-9a-fA-F]{7,}\b|\b[A-Za-z0-9_-]{20,}\b/g;
+// Only strip hex/random IDs that contain at least one digit so normal English words >=20 chars survive.
+const HASH_RE = /\b(?=[0-9a-fA-F]*[0-9])[0-9a-fA-F]{7,}\b|\b(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}\b/g;
 const MD_RE = /[`*_~#>\[\]]+/g;
+
+/**
+ * Fallback speakable cleanup when an LLM summary returns empty/blank.
+ */
+export function fallbackSpeakableText(rawText: string, maxWords = 50): string {
+  const direct = enforceSpeakableSummary(rawText, maxWords);
+  if (/[\p{L}\p{N}]{2}/u.test(direct)) return direct;
+  const relaxed = (rawText || "")
+    .replace(/^\s*[-•]+\s*/gm, "")
+    .replace(URL_RE, "")
+    .replace(HASH_RE, "")
+    .replace(/[/\\]+/g, " ")
+    .replace(MD_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const recovered = enforceSpeakableSummary(relaxed, maxWords);
+  return /[\p{L}\p{N}]/u.test(recovered) ? recovered : "";
+}
 
 /**
  * Enforces the strict <= 50-word speakable rule: plain conversational words only,
@@ -402,7 +421,8 @@ export class OrchestratorManager {
         { role: "user", content: userPrompt },
       ],
       temperature: jsonMode ? 0.15 : 0.3,
-      max_tokens: jsonMode ? 450 : 140,
+      // Give reasoning models (e.g. deepseek-v4.1-flash) enough token budget to finish thinking AND emit content.
+      max_tokens: jsonMode ? 600 : 450,
     };
     if (jsonMode) {
       body.response_format = { type: "json_object" };
@@ -428,9 +448,13 @@ export class OrchestratorManager {
       throw new Error(`${providerName} LLM error ${resp.status}: ${txt.slice(0, 200)}`);
     }
     const json = (await resp.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
+      choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null } }>;
     };
-    return String(json.choices?.[0]?.message?.content || "").trim();
+    const content = String(json.choices?.[0]?.message?.content || "").trim();
+    if (!content && json.choices?.[0]?.message?.reasoning_content) {
+      console.warn(`[llm-empty-content] model=${target.model} exhausted max_tokens inside reasoning_content`);
+    }
+    return content;
   }
 
   public async handleUserTranscript(
@@ -863,12 +887,13 @@ CRITICAL RULES:
       /https?:\/\/\S+|www\.\S+/i.test(trimmed) ||
       /(?:~|\/|[A-Za-z]:\\)(?:[\w.\-]+[/\\])+[\w.\-]*/.test(trimmed) ||
       /\b[\w\-]+(?:\/[\w.\-]+)+\b/.test(trimmed) ||
-      /\b[0-9a-fA-F]{7,}\b|\b[A-Za-z0-9_-]{20,}\b/.test(trimmed) ||
+      /\b(?=[0-9a-fA-F]*[0-9])[0-9a-fA-F]{7,}\b|\b(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}\b/.test(trimmed) ||
       /[`*_~#>\[\]]/.test(trimmed);
     if (!hasFormatting) return trimmed;
     const latestUserTurn = [...recentTurns].reverse().find((t) => t.role === "user")?.text;
     const topic = latestUserTurn || bridgeCtx?.sessionTitle || "Assistant reply";
-    return this.summarizeForSpeech(topic, trimmed, false);
+    const summarized = await this.summarizeForSpeech(topic, trimmed, false);
+    return summarized || fallbackSpeakableText(trimmed);
   }
 
   public async summarizeForSpeech(
@@ -885,9 +910,13 @@ STRICT RULES:
     const userMsg = `Task: ${title}\nFailed: ${failed}\nSubagent output:\n${rawAnswer.slice(0, 6000)}`;
     try {
       const raw = await this.chatCompletion(sysPrompt, userMsg, false);
-      return enforceSpeakableSummary(raw);
+      const clean = enforceSpeakableSummary(raw);
+      if (clean) return clean;
+      return fallbackSpeakableText(rawAnswer) || enforceSpeakableSummary(
+        failed ? `The background task ${title} failed.` : `Finished ${title}.`,
+      );
     } catch {
-      return enforceSpeakableSummary(
+      return fallbackSpeakableText(rawAnswer) || enforceSpeakableSummary(
         failed ? `The background task ${title} failed.` : `Finished ${title}.`,
       );
     }

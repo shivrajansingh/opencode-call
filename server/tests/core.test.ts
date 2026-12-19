@@ -15,7 +15,7 @@ import {
 } from "../src/audio";
 import { ConfigStore } from "../src/config";
 import { SileroNeuralVad } from "../src/neuralVad";
-import { enforceSpeakableSummary, isLikelySttHallucination } from "../src/orchestrator";
+import { enforceSpeakableSummary, fallbackSpeakableText, isLikelySttHallucination } from "../src/orchestrator";
 
 test("enforceSpeakableSummary enforces <= 50 words and strips forbidden tokens", () => {
   const dirty =
@@ -27,6 +27,18 @@ test("enforceSpeakableSummary enforces <= 50 words and strips forbidden tokens",
   expect(clean).not.toContain("deadbeef123456");
   expect(clean).not.toContain("`");
   expect(clean.split(/\s+/).length).toBeLessThanOrEqual(50);
+
+  // Alphabetic class/folder names >= 20 chars must NOT be stripped by HASH_RE
+  const kept = enforceSpeakableSummary("Folders include LocalCallCoordinator and TechnicalHeist-Project.");
+  expect(kept).toContain("LocalCallCoordinator");
+  expect(kept).toContain("TechnicalHeist-Project");
+});
+
+test("fallbackSpeakableText recovers readable speech from slash-heavy directory outputs", () => {
+  const raw = "- src/index.ts\n- src/orchestrator.ts";
+  const recovered = fallbackSpeakableText(raw);
+  expect(recovered.length).toBeGreaterThan(0);
+  expect(recovered).toContain("index.ts");
 });
 
 test("StreamingResampler44to48 emits 960-sample 48kHz frames across uneven chunks", () => {

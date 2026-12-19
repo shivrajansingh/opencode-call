@@ -4,11 +4,13 @@ import { resolve } from "node:path";
 import {
   FRAME_SAMPLES_48K,
   HighPassFilter16k,
+  ReferenceEchoCanceller,
   StreamingResampler44to48,
   computeRms,
   denoisePcm16,
   downsample48to16,
   isSelfEchoTranscript,
+  type EchoReferenceSource,
 } from "../src/audio";
 import { ConfigStore } from "../src/config";
 import { enforceSpeakableSummary } from "../src/orchestrator";
@@ -110,4 +112,100 @@ test("echo guard during TTS is enabled by default", () => {
   } finally {
     rmSync(tmpFile, { force: true });
   }
+});
+
+test("ReferenceEchoCanceller removes delayed speaker echo while preserving user speech", () => {
+  const sr = 16000;
+  const frameLen = 320;
+  const frames = 320; // 6.4 s
+  const total = frames * frameLen;
+  const ref = new Float32Array(total);
+  let seed = 123456789;
+  const rand = () => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return (seed / 0x7fffffff) * 2 - 1;
+  };
+  let lp = 0;
+  for (let i = 0; i < total; i++) {
+    const env = 0.35 + 0.65 * Math.abs(Math.sin(i / 1400));
+    lp = lp * 0.72 + rand() * 0.28;
+    ref[i] = Math.round(Math.sin(i * 0.09) * 5000 * env + lp * 4500 * env);
+  }
+
+  const delay = 960;
+  const taps = [0.45, 0.12, -0.08, 0.05, 0.03];
+  const echoAt = (t: number) => {
+    let v = 0;
+    for (let k = 0; k < taps.length; k++) {
+      const idx = t - delay - k * 12;
+      if (idx >= 0) v += taps[k]! * ref[idx]!;
+    }
+    return v;
+  };
+
+  const userStart = 160 * frameLen; // 3.2 s
+  const userEnd = 220 * frameLen; // 4.4 s
+  const user = new Float32Array(total);
+  let us = 424242;
+  const urand = () => {
+    us = (us * 1103515245 + 12345) & 0x7fffffff;
+    return (us / 0x7fffffff) * 2 - 1;
+  };
+  let ulp = 0;
+  for (let t = userStart; t < userEnd; t++) {
+    ulp = ulp * 0.65 + urand() * 0.35;
+    user[t] = Math.round((Math.sin(t * 0.13) * 3500 + ulp * 4000) * 0.9);
+  }
+
+  let emitted = 0;
+  const source: EchoReferenceSource = {
+    get refTotal() {
+      return emitted;
+    },
+    copyRef(absStart: number, out: Float32Array): boolean {
+      if (absStart < 0 || absStart + out.length > emitted) return false;
+      for (let i = 0; i < out.length; i++) out[i] = ref[absStart + i]!;
+      return true;
+    },
+  };
+
+  const aec = new ReferenceEchoCanceller();
+  const inputFrames: Int16Array[] = [];
+  const residualFrames: Int16Array[] = [];
+  for (let f = 0; f < frames; f++) {
+    emitted = (f + 1) * frameLen;
+    const frame = new Int16Array(frameLen);
+    for (let j = 0; j < frameLen; j++) {
+      const t = f * frameLen + j;
+      const noise = rand() * 25;
+      const sample = echoAt(t) + user[t]! + noise;
+      frame[j] = Math.max(-32768, Math.min(32767, Math.round(sample)));
+    }
+    const res = aec.process(frame, source);
+    inputFrames.push(frame);
+    residualFrames.push(res.residual);
+  }
+
+  const windowRms = (arr: Int16Array[], from: number, to: number) => {
+    const joined = new Int16Array((to - from) * frameLen);
+    for (let f = from; f < to; f++) joined.set(arr[f]!, (f - from) * frameLen);
+    return computeRms(joined);
+  };
+
+  expect(aec.isLocked).toBe(true);
+  const echoOnlyIn = windowRms(inputFrames, 100, 140);
+  const echoOnlyRes = windowRms(residualFrames, 100, 140);
+  expect(echoOnlyRes).toBeLessThan(echoOnlyIn * 0.25);
+
+  const userJoined = new Int16Array((userEnd - userStart));
+  for (let t = userStart; t < userEnd; t++) {
+    userJoined[t - userStart] = Math.round(user[t]!);
+  }
+  const userRms = computeRms(userJoined);
+  const doubleTalkRes = windowRms(residualFrames, 172, 212);
+  expect(doubleTalkRes).toBeGreaterThan(userRms * 0.5);
+
+  const tailIn = windowRms(inputFrames, 250, 290);
+  const tailRes = windowRms(residualFrames, 250, 290);
+  expect(tailRes).toBeLessThan(tailIn * 0.35);
 });

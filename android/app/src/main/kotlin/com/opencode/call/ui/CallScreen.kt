@@ -476,7 +476,7 @@ private fun SettingsDialog(
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = echoGuard, onCheckedChange = { echoGuard = it })
-                    Text("Echo guard during TTS (mute mic while speaking)", fontSize = 12.sp)
+                    Text("Echo guard during TTS (cancel speaker echo)", fontSize = 12.sp)
                 }
 
                 HorizontalDivider()

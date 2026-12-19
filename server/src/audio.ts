@@ -174,15 +174,20 @@ export function denoisePcm16(pcm: Int16Array, noiseFloorRms: number): Int16Array
   return out;
 }
 
+const REF_RING_SAMPLES = 64000;
+
 /**
  * Paces 20 ms Opus RTP packets onto a werift MediaStreamTrack and supports instant flush for barge-in.
+ * Keeps a rolling 16 kHz copy of everything emitted as an echo-cancellation reference.
  */
-export class OutboundAudioStream {
+export class OutboundAudioStream implements EchoReferenceSource {
   public readonly track = new MediaStreamTrack({ kind: "audio" });
   private readonly encoder = new OpusScript(OUT_SAMPLE_RATE, 1, OpusScript.Application.VOIP);
   private readonly resampler = new StreamingResampler44to48();
   private readonly frameQueue: Int16Array[] = [];
   private readonly silentOpusFrame: Buffer;
+  private readonly refRing = new Float32Array(REF_RING_SAMPLES);
+  private refTotalSamples = 0;
   private payloadType = 96;
   private seq = Math.floor(Math.random() * 10000);
   private timestamp = Math.floor(Math.random() * 100000);
@@ -194,6 +199,25 @@ export class OutboundAudioStream {
   constructor() {
     const silence = Buffer.alloc(FRAME_SAMPLES_48K * 2);
     this.silentOpusFrame = Buffer.from(this.encoder.encode(silence, FRAME_SAMPLES_48K));
+  }
+
+  public get refTotal(): number {
+    return this.refTotalSamples;
+  }
+
+  public copyRef(absStart: number, out: Float32Array): boolean {
+    const len = out.length;
+    if (absStart < 0 || absStart + len > this.refTotalSamples) return false;
+    if (absStart < this.refTotalSamples - REF_RING_SAMPLES) return false;
+    let idx = absStart % REF_RING_SAMPLES;
+    let written = 0;
+    while (written < len) {
+      const chunk = Math.min(len - written, REF_RING_SAMPLES - idx);
+      out.set(this.refRing.subarray(idx, idx + chunk), written);
+      written += chunk;
+      idx = (idx + chunk) % REF_RING_SAMPLES;
+    }
+    return true;
   }
 
   public setPayloadType(pt: number): void {
@@ -279,6 +303,278 @@ export class OutboundAudioStream {
     } catch {
       // Track closed or peer disconnected
     }
+
+    const refSamples = pcmFrame ? downsample48to16(pcmFrame) : null;
+    for (let i = 0; i < FRAME_SAMPLES_16K; i++) {
+      this.refRing[this.refTotalSamples % REF_RING_SAMPLES] = refSamples ? refSamples[i]! : 0;
+      this.refTotalSamples += 1;
+    }
+  }
+}
+
+export interface EchoReferenceSource {
+  readonly refTotal: number;
+  copyRef(absStart: number, out: Float32Array): boolean;
+}
+
+const AEC_CORR_WINDOW = 2000;
+const AEC_MAX_DELAY = 10000;
+const AEC_FILTER_TAPS = 512;
+const AEC_INBOUND_HISTORY = 2048;
+const AEC_ESTIMATE_INTERVAL_FRAMES = 12;
+const AEC_LOCK_CORR_THRESHOLD = 0.25;
+const AEC_NLMS_MU = 0.7;
+
+export interface EchoCancellationResult {
+  residual: Int16Array;
+  active: boolean;
+}
+
+/**
+ * Server-side acoustic echo canceller: aligns inbound mic audio against the
+ * outbound TTS reference via normalized cross-correlation, then removes the
+ * echo with an NLMS adaptive FIR filter so user speech during TTS survives.
+ */
+export class ReferenceEchoCanceller {
+  private readonly inboundRing = new Float32Array(AEC_INBOUND_HISTORY);
+  private readonly corrIn = new Float32Array(AEC_CORR_WINDOW);
+  private readonly refChunk = new Float32Array(AEC_CORR_WINDOW + AEC_MAX_DELAY);
+  private readonly filterScratch = new Float32Array(AEC_FILTER_TAPS + 480);
+  private weights = new Float32Array(AEC_FILTER_TAPS);
+  private inTotal = 0;
+  private locked = false;
+  private offset = 0;
+  private framesSinceEstimate = 0;
+  private lowCorrStreak = 0;
+  private framesSinceLock = 0;
+  private consecutiveGoodFrames = 0;
+  private converged = false;
+
+  public get isLocked(): boolean {
+    return this.locked;
+  }
+
+  public get isConverged(): boolean {
+    return this.locked && this.converged;
+  }
+
+  public appendInbound(frame: Int16Array | Float32Array): void {
+    for (let i = 0; i < frame.length; i++) {
+      this.inboundRing[this.inTotal % AEC_INBOUND_HISTORY] = frame[i]!;
+      this.inTotal += 1;
+    }
+  }
+
+  public process(frame: Int16Array, ref: EchoReferenceSource): EchoCancellationResult {
+    const n = frame.length;
+    const i0 = this.inTotal;
+    this.appendInbound(frame);
+    this.framesSinceEstimate += 1;
+    const estimateDue = this.locked
+      ? this.framesSinceEstimate >= AEC_ESTIMATE_INTERVAL_FRAMES
+      : this.framesSinceEstimate >= 3;
+    if (estimateDue) {
+      this.framesSinceEstimate = 0;
+      const est = this.estimateDelay(ref);
+      if (est) {
+        if (!this.locked) {
+          this.locked = true;
+          this.offset = est.offset;
+          this.weights = new Float32Array(AEC_FILTER_TAPS);
+          this.weights[0] = est.gain;
+          this.lowCorrStreak = 0;
+          this.framesSinceLock = 0;
+          this.consecutiveGoodFrames = 0;
+          this.converged = false;
+          console.log(
+            `[aec] locked delay=${Math.round(est.delay / 16)}ms corr=${est.corr.toFixed(2)} gain=${est.gain.toFixed(2)}`,
+          );
+        } else {
+          const delta = est.offset - this.offset;
+          if (delta !== 0) {
+            this.offset = est.offset;
+            if (Math.abs(delta) >= AEC_FILTER_TAPS) {
+              this.weights = new Float32Array(AEC_FILTER_TAPS);
+              this.weights[0] = est.gain;
+            } else {
+              const shifted = new Float32Array(AEC_FILTER_TAPS);
+              for (let k = 0; k < AEC_FILTER_TAPS; k++) {
+                const src = k - delta;
+                if (src >= 0 && src < AEC_FILTER_TAPS) shifted[k] = this.weights[src]!;
+              }
+              this.weights = shifted;
+            }
+          }
+          this.lowCorrStreak = 0;
+        }
+      } else if (this.locked) {
+        this.lowCorrStreak += 1;
+        if (this.lowCorrStreak >= 8) {
+          this.locked = false;
+          this.weights = new Float32Array(AEC_FILTER_TAPS);
+          this.framesSinceLock = 0;
+          this.consecutiveGoodFrames = 0;
+          this.converged = false;
+          console.log("[aec] unlocked");
+        }
+      }
+    }
+
+    if (!this.locked) {
+      return { residual: frame, active: false };
+    }
+
+    const start = i0 + this.offset - (AEC_FILTER_TAPS - 1);
+    if (start < 0 || start + n + AEC_FILTER_TAPS - 1 > ref.refTotal) {
+      return { residual: frame, active: false };
+    }
+    const scratch = this.filterScratch.subarray(0, n + AEC_FILTER_TAPS - 1);
+    if (!ref.copyRef(start, scratch)) {
+      return { residual: frame, active: false };
+    }
+
+    const L = AEC_FILTER_TAPS;
+    const residual = new Int16Array(n);
+    const w = this.weights;
+
+    // Pass 1: residual with frozen weights to detect double-talk (user speech over the echo).
+    let inSq = 0;
+    let preSq = 0;
+    for (let j = 0; j < n; j++) {
+      const head = j + L - 1;
+      let dot = 0;
+      for (let k = 0; k < L; k++) {
+        dot += w[k]! * scratch[head - k]!;
+      }
+      const target = frame[j]!;
+      const outSample = Math.max(-32768, Math.min(32767, Math.round(target - dot)));
+      residual[j] = outSample;
+      inSq += target * target;
+      preSq += outSample * outSample;
+    }
+    const inFrameRms = Math.sqrt(inSq / n);
+    const preRatio = inFrameRms > 60 ? Math.sqrt(preSq / n) / inFrameRms : 0;
+    const allowAdapt = !this.converged || preRatio < 0.5;
+
+    // Pass 2: NLMS update only when the mic signal is echo-dominated, so user speech is untouched.
+    if (allowAdapt) {
+      for (let j = 0; j < n; j++) {
+        const head = j + L - 1;
+        let dot = 0;
+        let energy = 0;
+        for (let k = 0; k < L; k++) {
+          const x = scratch[head - k]!;
+          dot += w[k]! * x;
+          energy += x * x;
+        }
+        const err = frame[j]! - dot;
+        residual[j] = Math.max(-32768, Math.min(32767, Math.round(err)));
+        const norm = (AEC_NLMS_MU * err) / (energy + 1e-3);
+        if (norm !== 0) {
+          for (let k = 0; k < L; k++) {
+            const next = w[k]! + norm * scratch[head - k]!;
+            w[k] = next > 4 ? 4 : next < -4 ? -4 : next;
+          }
+        }
+      }
+    }
+    this.framesSinceLock += 1;
+
+    if (!this.converged) {
+      if (inFrameRms > 100) {
+        if (preRatio < 0.3) {
+          this.consecutiveGoodFrames += 1;
+          if (this.consecutiveGoodFrames >= 3) {
+            this.converged = true;
+            console.log(`[aec] converged after ${this.framesSinceLock} frames`);
+          }
+        } else {
+          this.consecutiveGoodFrames = 0;
+        }
+      }
+      return { residual: frame, active: false };
+    }
+    return { residual, active: true };
+  }
+
+  private estimateDelay(
+    ref: EchoReferenceSource,
+  ): { offset: number; delay: number; corr: number; gain: number } | null {
+    const W = AEC_CORR_WINDOW;
+    if (this.inTotal < W || ref.refTotal < W + AEC_MAX_DELAY) return null;
+
+    const startAbs = this.inTotal - W;
+    let inEnergy = 0;
+    for (let j = 0; j < W; j++) {
+      const s = this.inboundRing[(startAbs + j) % AEC_INBOUND_HISTORY]!;
+      this.corrIn[j] = s;
+      inEnergy += s * s;
+    }
+    if (inEnergy < W * 60 * 60) return null;
+
+    const chunkStart = ref.refTotal - W - AEC_MAX_DELAY;
+    if (!ref.copyRef(chunkStart, this.refChunk)) return null;
+
+    let coarseInEnergy = 0;
+    for (let j = 0; j < W; j += 2) {
+      const s = this.corrIn[j]!;
+      coarseInEnergy += s * s;
+    }
+    if (coarseInEnergy <= 0) return null;
+
+    let bestCoarseDelay = -1;
+    let bestCoarseScore = -1;
+    for (let d = 0; d <= AEC_MAX_DELAY; d += 2) {
+      const offsetInChunk = AEC_MAX_DELAY - d;
+      let dot = 0;
+      let refE = 0;
+      for (let j = 0; j < W; j += 2) {
+        const r = this.refChunk[j + offsetInChunk]!;
+        dot += this.corrIn[j]! * r;
+        refE += r * r;
+      }
+      if (dot <= 0 || refE <= 0) continue;
+      const score = dot / Math.sqrt(coarseInEnergy * refE);
+      if (score > bestCoarseScore) {
+        bestCoarseScore = score;
+        bestCoarseDelay = d;
+      }
+    }
+    if (bestCoarseDelay < 0) return null;
+
+    let bestDelay = bestCoarseDelay;
+    let bestScore = -1;
+    let bestDot = 0;
+    let bestRefE = 0;
+    const dMin = Math.max(0, bestCoarseDelay - 4);
+    const dMax = Math.min(AEC_MAX_DELAY, bestCoarseDelay + 4);
+    for (let d = dMin; d <= dMax; d++) {
+      const offsetInChunk = AEC_MAX_DELAY - d;
+      let dot = 0;
+      let refE = 0;
+      for (let j = 0; j < W; j++) {
+        const r = this.refChunk[j + offsetInChunk]!;
+        dot += this.corrIn[j]! * r;
+        refE += r * r;
+      }
+      if (dot <= 0 || refE <= 0) continue;
+      const score = dot / Math.sqrt(inEnergy * refE);
+      if (score > bestScore) {
+        bestScore = score;
+        bestDelay = d;
+        bestDot = dot;
+        bestRefE = refE;
+      }
+    }
+    if (bestScore < AEC_LOCK_CORR_THRESHOLD || bestRefE <= 0) return null;
+
+    const gain = Math.max(-2, Math.min(2, bestDot / bestRefE));
+    return {
+      offset: ref.refTotal - this.inTotal - bestDelay,
+      delay: bestDelay,
+      corr: bestScore,
+      gain,
+    };
   }
 }
 
@@ -354,6 +650,8 @@ export interface InboundVadCallbacks {
   onSpeechState?: (speaking: boolean) => void | Promise<void>;
 }
 
+const ECHO_TAIL_MS = 900;
+
 /**
  * Decodes incoming WebRTC Opus RTP packets, detects barge-in immediately,
  * and slices speech turns via energy VAD into 16 kHz WAV utterances for STT.
@@ -361,6 +659,7 @@ export interface InboundVadCallbacks {
 export class InboundVadPipeline {
   private readonly decoder = new OpusScript(OUT_SAMPLE_RATE, 1, OpusScript.Application.VOIP);
   private readonly highPass = new HighPassFilter16k();
+  private readonly echo = new ReferenceEchoCanceller();
   private readonly preroll: Int16Array[] = [];
   private readonly speechChunks: Int16Array[] = [];
   private noiseFloorRms = 220;
@@ -412,9 +711,7 @@ export class InboundVadPipeline {
     const raw16 = downsample48to16(pcm48);
     if (raw16.length === 0) return;
 
-    const pcm16 = this.highPass.process(raw16);
-    const frameMs = (pcm16.length / IN_SAMPLE_RATE) * 1000;
-    const rms = computeRms(pcm16);
+    const frameMs = (raw16.length / IN_SAMPLE_RATE) * 1000;
     const s = this.config.settings;
     const now = Date.now();
     const playing = this.outbound.isPlaying;
@@ -427,12 +724,28 @@ export class InboundVadPipeline {
     }
     this.wasPlaying = playing;
 
-    if (s.echoGuardDuringTts && playing) {
-      this.preroll.length = 0;
-      this.bargeStreak = 0;
-      return;
+    const echoTail = s.echoGuardDuringTts && now - this.lastPlayingAtMs < ECHO_TAIL_MS;
+    const echoPhase = s.echoGuardDuringTts && (playing || echoTail);
+    let pcm16: Int16Array;
+    let echoCancelled = false;
+    if (echoPhase) {
+      const aec = this.echo.process(raw16, this.outbound);
+      if (!aec.active) {
+        // Echo canceller has not locked onto the speaker echo yet: stay muted instead of self-triggering.
+        this.preroll.length = 0;
+        this.bargeStreak = 0;
+        this.loudStreak = 0;
+        this.softStreak = 0;
+        return;
+      }
+      pcm16 = this.highPass.process(aec.residual);
+      echoCancelled = true;
+    } else {
+      this.echo.appendInbound(raw16);
+      pcm16 = this.highPass.process(raw16);
     }
 
+    const rms = computeRms(pcm16);
     const adaptiveVadThreshold = Math.max(s.vadRmsThreshold, Math.round(this.noiseFloorRms * 2.0));
     const softOnsetThreshold = Math.max(340, Math.round(adaptiveVadThreshold * 0.55));
     const keepSpeechThreshold = Math.max(260, Math.round(adaptiveVadThreshold * 0.4));
@@ -454,8 +767,8 @@ export class InboundVadPipeline {
       } else {
         this.bargeStreak = 0;
       }
-      // Do not buffer speaker-bleed audio into pre-roll while TTS is actively playing
-      if (!this.inSpeech && !bargedInNow) {
+      if (!echoCancelled && !this.inSpeech && !bargedInNow) {
+        // No echo reference available: do not buffer speaker-bleed audio into pre-roll.
         if (rms < adaptiveBargeThreshold) {
           this.preroll.length = 0;
           this.loudStreak = 0;
@@ -470,7 +783,7 @@ export class InboundVadPipeline {
       this.bargeStreak = 0;
     }
 
-    if (!this.inSpeech && !bargedInNow && now < this.cooldownUntilMs) {
+    if (!this.inSpeech && !bargedInNow && !echoCancelled && now < this.cooldownUntilMs) {
       this.preroll.length = 0;
       this.loudStreak = 0;
       this.softStreak = 0;

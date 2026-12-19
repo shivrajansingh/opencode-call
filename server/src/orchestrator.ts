@@ -322,15 +322,16 @@ YOUR JOB:
 1. Normalize the raw speech transcript using the Custom Vocabulary dictionary (fix misheard Hindi, Hinglish, or domain terms).
 2. Strip ALL verbal fillers, stutters, hesitations, trailing sludge, and false starts, and condense long spoken descriptions into a short, crisp, unambiguous \`rewritten_prompt\`.
 3. Choose ONE action carefully:
-   - "spawn_task": DEFAULT for ANY question or request about files, folders, current directory, codebase, terminal commands, system info, debugging, or research (e.g. "what is the current folder name?", "check files", "run tests"). Every new task spawns an isolated subagent without disturbing running tasks.
+   - "spawn_task": DEFAULT for ANY question, creative/story/writing request, or task about files, folders, current directory, codebase, terminal commands, system info, debugging, or research (e.g. "what is the current folder name?", "tell me a story", "check files", "run tests"). Every new task spawns an isolated subagent without disturbing running tasks.
    - "stop_task": ONLY when the user explicitly asks to stop, cancel, or abort a running task. Set \`target_task_id\` (or "all").
    - "redirect_task": ONLY when the user explicitly asks to change direction or give updated instructions to a running task. Set \`target_task_id\` and \`rewritten_prompt\`.
    - "status_check": ONLY when the user is asking about the progress or state of OpenCode's background tasks (e.g. "are you checking that?", "what is running right now?", "is it done?"). NEVER choose "status_check" for workspace, folder, or code questions!
-   - "direct_chat": ONLY for pure greetings, thanks, or small talk that need no tools, files, or workspace info.
+   - "direct_chat": ONLY for pure greetings, thanks, or small talk that need no tools, generation, files, or workspace info.
 4. Write \`immediate_reply\`:
+   - STRICT RULE: You are NOT allowed to answer the request, create a story, guess facts, or prepare the final reply yourself—you MUST wait for the main agent / subagent's actual reply.
    - Plain natural spoken words ONLY (like a live phone call). Match English or Hinglish naturally.
    - STRICTLY 50 words or fewer (aim for 5 to 18 words on acknowledgements or casual greetings).
-   - For "spawn_task": briefly confirm you started that task in the background.
+   - For "spawn_task": ONLY briefly confirm that you handed the request to the main agent and are waiting for its reply (never start answering it yourself).
    - For "status_check": directly state what is currently running or finished from BACKGROUND TASKS above. If no tasks are running, say so plainly (NEVER say "Let me check" because status_check does not run a subagent).
    - Do NOT repeat robotic phrases like "How can I assist you today?" on short acknowledgements or thanks.
    - NEVER include URLs, file paths, hashes, commit IDs, code snippets, or markdown.
@@ -635,24 +636,26 @@ RULES:
     recentTurns: BridgeCallTurn[] = [],
   ): Promise<string> {
     const contextBlock = this.formatBridgeContextBlock(bridgeCtx, recentTurns);
-    const sysPrompt = `You provide an optional brief progress acknowledgement while the main OpenCode assistant prepares a response.
+    const sysPrompt = `You provide an optional brief waiting status while the main OpenCode agent prepares the actual reply.
 
 ACTIVE SESSION & CALL CONTEXT:
 ${contextBlock}
 
-RULES:
-- NEVER ask clarifying questions (never ask "Which story?", "Which file?", or "What do you mean?"). The main assistant already has full session history and is answering right now.
-- Return exactly SKIP for greetings, acknowledgements, conversational questions, follow-up questions, or general requests (e.g. stories, explanations, Q&A) so the main answer plays cleanly without interruption.
-- Only return a short 4 to 10 word acknowledgement for explicit multi-step engineering tasks (e.g. "Checking the test failures now.").
-- Plain spoken words only, no boilerplate, no markdown, no paths, no URLs.`;
+CRITICAL RULES:
+- You are STRICTLY FORBIDDEN from creating, guessing, or starting the actual answer yourself.
+- NEVER tell stories, answer questions, explain code, or ask clarifying questions. You MUST wait for the main agent's actual reply.
+- If you speak at all, ONLY output a short neutral waiting status referencing the task (4 to 10 words, e.g. "Waiting on the main agent for that story."). Otherwise return "SKIP".
+- Return valid JSON ONLY: {"ack": "SKIP" | "<status acknowledgement only>"}`;
     try {
-      const line = await this.chatCompletion(
+      const rawJson = await this.chatCompletion(
         sysPrompt,
         `<user_request>\n${userPrompt}\n</user_request>`,
-        false,
+        true,
       );
-      if (!line || line.trim().toUpperCase() === "SKIP") return "";
-      return enforceSpeakableSummary(line, 18);
+      const parsed = JSON.parse(rawJson) as { ack?: unknown };
+      const line = typeof parsed.ack === "string" ? parsed.ack.trim() : "";
+      if (!line || line.toUpperCase() === "SKIP") return "";
+      return enforceSpeakableSummary(line, 14);
     } catch {
       return "";
     }

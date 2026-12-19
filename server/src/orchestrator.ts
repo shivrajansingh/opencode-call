@@ -183,6 +183,75 @@ export function isTrivialNoiseTranscript(text: string): boolean {
   return wordChars.length <= 1;
 }
 
+const ALWAYS_HALLUCINATION_PHRASES = new Set([
+  "thanks for watching",
+  "thank you for watching",
+  "thank you very much for watching",
+  "please subscribe",
+  "subscribe to my channel",
+  "subtitles by",
+  "transcribed by",
+  "amara org",
+  "mbc",
+]);
+
+const BORDERLINE_HALLUCINATION_PHRASES = new Set([
+  "thank you",
+  "thanks",
+  "thank you very much",
+  "thanks a lot",
+  "you",
+  "bye",
+  "bye bye",
+  "okay",
+  "ok",
+  "hmm",
+  "uh",
+  "um",
+  "shukriya",
+  "dhanyawad",
+]);
+
+/**
+ * Drops common Whisper non-speech hallucinations ("Thank you.", "Thanks for watching.", etc.)
+ * emitted on environmental noise or borderline captures while preserving clear, high-confidence user speech.
+ */
+export function isLikelySttHallucination(
+  transcript: string,
+  stats?: {
+    voicedMs?: number;
+    peakRms?: number;
+    noiseFloorRms?: number;
+    maxSpeechProb?: number;
+  },
+): boolean {
+  const normalized = (transcript || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) return true;
+
+  for (const phrase of ALWAYS_HALLUCINATION_PHRASES) {
+    if (normalized === phrase || normalized.includes(phrase)) {
+      return true;
+    }
+  }
+
+  if (!BORDERLINE_HALLUCINATION_PHRASES.has(normalized)) {
+    return false;
+  }
+
+  // Borderline noise hallucination phrases require high neural vocal confidence AND clear SNR to pass.
+  const prob = stats?.maxSpeechProb ?? 1;
+  const voicedMs = stats?.voicedMs ?? 0;
+  const peakRms = stats?.peakRms ?? 0;
+  const noiseFloor = stats?.noiseFloorRms ?? 220;
+  const highConfidenceSpeech =
+    prob >= 0.78 && voicedMs >= 320 && peakRms >= Math.max(1200, noiseFloor * 3.0);
+  return !highConfidenceSpeech;
+}
+
 /**
  * Prevents the transcript cleaner LLM from answering/expanding an imperative
  * (e.g. turning "Tell me a short story" into a generated 500-char story).

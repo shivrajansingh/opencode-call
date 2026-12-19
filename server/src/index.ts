@@ -10,21 +10,25 @@ import {
   isSelfEchoTranscript,
 } from "./audio";
 import { ConfigStore, HEYGEN_VOICES, getLocalLanIp } from "./config";
+import { SileroNeuralVad } from "./neuralVad";
 import {
   type BridgeCallTurn,
   type BridgeSessionContext,
   OrchestratorManager,
+  isLikelySttHallucination,
   isTrivialNoiseTranscript,
   mergeBridgeSessionContext,
   sanitizeBridgeSessionContext,
 } from "./orchestrator";
-import { SpeechService } from "./speech";
+import { SpeechService, pcm16ToWavBytes } from "./speech";
 
 const PORT = Number(process.env.PORT || 8765);
 const PUBLIC_DIR = resolve(import.meta.dir, "../public");
 
 const config = new ConfigStore();
 const speech = new SpeechService(config);
+const neuralVad = new SileroNeuralVad();
+void neuralVad.init();
 
 const wsClients = new Set<ServerWebSocket<unknown>>();
 const transcriptHistory: Array<Record<string, unknown>> = [];
@@ -219,26 +223,53 @@ function triggerBargeIn(session: PeerSession, source = "vad"): void {
 
 function handleUtterance(session: PeerSession, payload: UtterancePayload): void {
   const capturedBargeGen = session.bargeInGen;
-  // Transcribe immediately in parallel without risking an unhandled rejection,
-  // while serializing orchestration/delivery in arrival order.
-  const sttPromise = speech.transcribeWav(payload.wav).then(
-    (text) => ({ ok: true as const, text }),
-    (err) => ({ ok: false as const, err }),
-  );
   session.utteranceChain = session.utteranceChain.then(async () => {
-    broadcast({ type: "call_state", state: "thinking" });
     try {
-      const sttRes = await sttPromise;
-      if (!sttRes.ok) throw sttRes.err;
-      const rawText = sttRes.text;
+      const vadRes = await neuralVad.analyzeAndTrim(payload.pcm16);
+      if (!vadRes.isSpeech) {
+        console.log(
+          `[vad-neural-drop] peer=${session.peerId} maxProb=${vadRes.maxProb.toFixed(3)} speechFrames=${vadRes.speechFrameCount}/${vadRes.totalFrames} peakRms=${payload.peakRms} floor=${payload.noiseFloorRms}`,
+        );
+        broadcast({ type: "call_state", state: session.outbound.isPlaying ? "speaking" : "listening" });
+        return;
+      }
+
+      if (session.bargeInGen !== capturedBargeGen) {
+        console.log("[stt-stale] dropped utterance after barge-in before STT");
+        return;
+      }
+
+      broadcast({ type: "call_state", state: "thinking" });
+      const trimmedBytes = new Uint8Array(
+        vadRes.trimmedPcm.buffer,
+        vadRes.trimmedPcm.byteOffset,
+        vadRes.trimmedPcm.byteLength,
+      );
+      const sttWav =
+        vadRes.usedNeuralVad && vadRes.trimmedPcm.length < payload.pcm16.length
+          ? pcm16ToWavBytes(trimmedBytes, 16000, 1)
+          : payload.wav;
+      const rawText = await speech.transcribeWav(sttWav);
       console.log(
-        `[stt] peer=${session.peerId} mode=${session.mode} dur=${payload.durationMs}ms voiced=${payload.voicedMs}ms peakRms=${payload.peakRms} text=${JSON.stringify(rawText)}`,
+        `[stt] peer=${session.peerId} mode=${session.mode} neural=${vadRes.usedNeuralVad ? vadRes.maxProb.toFixed(2) : "off"} dur=${payload.durationMs}ms voiced=${payload.voicedMs}ms peakRms=${payload.peakRms} text=${JSON.stringify(rawText)}`,
       );
       if (session.bargeInGen !== capturedBargeGen) {
         console.log(`[stt-stale] dropped pre-barge-in transcript: ${JSON.stringify(rawText)}`);
         return;
       }
       if (!rawText.trim() || isTrivialNoiseTranscript(rawText)) {
+        broadcast({ type: "call_state", state: session.outbound.isPlaying ? "speaking" : "listening" });
+        return;
+      }
+      if (
+        isLikelySttHallucination(rawText, {
+          voicedMs: payload.voicedMs,
+          peakRms: payload.peakRms,
+          noiseFloorRms: payload.noiseFloorRms,
+          maxSpeechProb: vadRes.maxProb,
+        })
+      ) {
+        console.log(`[stt-hallucination-drop] ignored noise hallucination: ${JSON.stringify(rawText)}`);
         broadcast({ type: "call_state", state: session.outbound.isPlaying ? "speaking" : "listening" });
         return;
       }

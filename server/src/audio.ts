@@ -638,10 +638,52 @@ export function isSelfEchoTranscript(
 
 export interface UtterancePayload {
   wav: Uint8Array;
+  pcm16: Int16Array;
   durationMs: number;
   voicedMs: number;
   peakRms: number;
+  noiseFloorRms: number;
   nearTts: boolean;
+}
+
+export function computeZeroCrossingRate(samples: Int16Array): number {
+  if (samples.length < 2) return 0;
+  let crossings = 0;
+  for (let i = 1; i < samples.length; i++) {
+    const prev = samples[i - 1]!;
+    const curr = samples[i]!;
+    if ((prev >= 0 && curr < 0) || (prev < 0 && curr >= 0)) {
+      crossings += 1;
+    }
+  }
+  return crossings / (samples.length - 1);
+}
+
+/**
+ * Synchronous spectral/energy gate rejecting broadband hiss/rustles and weak noise bursts.
+ */
+export function hasVocalEnergy(
+  pcm16: Int16Array,
+  noiseFloorRms: number,
+  minPeakRms = 420,
+): boolean {
+  if (pcm16.length < 1600) return false;
+  const frameLen = 320;
+  let vocalFrames = 0;
+  let peakRms = 0;
+  const frameThreshold = Math.max(minPeakRms, Math.round(noiseFloorRms * 1.9));
+  for (let offset = 0; offset + frameLen <= pcm16.length; offset += frameLen) {
+    const slice = pcm16.subarray(offset, offset + frameLen);
+    const rms = computeRms(slice);
+    if (rms > peakRms) peakRms = rms;
+    if (rms >= frameThreshold) {
+      const zcr = computeZeroCrossingRate(slice);
+      if (zcr <= 0.45) {
+        vocalFrames += 1;
+      }
+    }
+  }
+  return vocalFrames >= 3 && peakRms >= frameThreshold;
 }
 
 export interface InboundVadCallbacks {
@@ -746,9 +788,9 @@ export class InboundVadPipeline {
     }
 
     const rms = computeRms(pcm16);
-    const adaptiveVadThreshold = Math.max(s.vadRmsThreshold, Math.round(this.noiseFloorRms * 2.0));
-    const softOnsetThreshold = Math.max(340, Math.round(adaptiveVadThreshold * 0.55));
-    const keepSpeechThreshold = Math.max(260, Math.round(adaptiveVadThreshold * 0.4));
+    const adaptiveVadThreshold = Math.max(s.vadRmsThreshold, Math.round(this.noiseFloorRms * 2.1));
+    const softOnsetThreshold = Math.max(420, Math.round(adaptiveVadThreshold * 0.68));
+    const keepSpeechThreshold = Math.max(300, Math.round(adaptiveVadThreshold * 0.45));
     const adaptiveBargeThreshold = Math.max(
       s.bargeInRmsThreshold,
       Math.round(this.noiseFloorRms * 3.0),
@@ -848,7 +890,8 @@ export class InboundVadPipeline {
       this.softStreak = 0;
       void this.callbacks.onSpeechState?.(false);
 
-      if (this.voicedMs >= 160 && this.speechChunks.length > 0) {
+      const minPeakGate = Math.max(adaptiveVadThreshold * 0.85, this.noiseFloorRms * 2.2);
+      if (this.voicedMs >= 200 && this.peakRms >= minPeakGate && this.speechChunks.length > 0) {
         const totalLen = this.speechChunks.reduce((acc, c) => acc + c.length, 0);
         const combined = new Int16Array(totalLen);
         let offset = 0;
@@ -857,15 +900,19 @@ export class InboundVadPipeline {
           offset += chunk.length;
         }
         const denoised = denoisePcm16(combined, this.noiseFloorRms);
-        const wavBytes = new Uint8Array(denoised.buffer, denoised.byteOffset, denoised.byteLength);
-        const wav = pcm16ToWavBytes(wavBytes, IN_SAMPLE_RATE, 1);
-        void this.callbacks.onUtterance({
-          wav,
-          durationMs: Math.round(this.speechMs),
-          voicedMs: Math.round(this.voicedMs),
-          peakRms: Math.round(this.peakRms),
-          nearTts: this.nearTts,
-        });
+        if (hasVocalEnergy(denoised, this.noiseFloorRms, softOnsetThreshold)) {
+          const wavBytes = new Uint8Array(denoised.buffer, denoised.byteOffset, denoised.byteLength);
+          const wav = pcm16ToWavBytes(wavBytes, IN_SAMPLE_RATE, 1);
+          void this.callbacks.onUtterance({
+            wav,
+            pcm16: denoised,
+            durationMs: Math.round(this.speechMs),
+            voicedMs: Math.round(this.voicedMs),
+            peakRms: Math.round(this.peakRms),
+            noiseFloorRms: Math.round(this.noiseFloorRms),
+            nearTts: this.nearTts,
+          });
+        }
       }
 
       this.speechChunks.length = 0;

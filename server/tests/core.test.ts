@@ -9,11 +9,13 @@ import {
   computeRms,
   denoisePcm16,
   downsample48to16,
+  hasVocalEnergy,
   isSelfEchoTranscript,
   type EchoReferenceSource,
 } from "../src/audio";
 import { ConfigStore } from "../src/config";
-import { enforceSpeakableSummary } from "../src/orchestrator";
+import { SileroNeuralVad } from "../src/neuralVad";
+import { enforceSpeakableSummary, isLikelySttHallucination } from "../src/orchestrator";
 
 test("enforceSpeakableSummary enforces <= 50 words and strips forbidden tokens", () => {
   const dirty =
@@ -237,4 +239,58 @@ test("ReferenceEchoCanceller removes delayed speaker echo while preserving user 
   const tailIn = windowRms(inputFrames, 250, 290);
   const tailRes = windowRms(residualFrames, 250, 290);
   expect(tailRes).toBeLessThan(tailIn * 0.35);
+});
+
+test("hasVocalEnergy rejects high-frequency hiss and weak noise bursts", () => {
+  const sr = 16000;
+  // Alternating signs generate ~8 kHz hiss with ZCR ~1.0 (not speech)
+  const hiss = new Int16Array(sr);
+  for (let i = 0; i < hiss.length; i++) {
+    hiss[i] = i % 2 === 0 ? 1800 : -1800;
+  }
+  expect(hasVocalEnergy(hiss, 220)).toBe(false);
+
+  // Clear 220 Hz vowel-like tone above noise floor should pass energy/ZCR gate
+  const vocal = new Int16Array(sr);
+  for (let i = 0; i < vocal.length; i++) {
+    vocal[i] = Math.round(Math.sin((2 * Math.PI * 220 * i) / sr) * 2400);
+  }
+  expect(hasVocalEnergy(vocal, 220)).toBe(true);
+});
+
+test("SileroNeuralVad initializes WASM model and rejects stationary white noise", async () => {
+  const vad = new SileroNeuralVad();
+  const ready = await vad.init();
+  expect(ready).toBe(true);
+
+  const noise = new Int16Array(16000);
+  let seed = 987654321;
+  for (let i = 0; i < noise.length; i++) {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    noise[i] = Math.round(((seed / 0x7fffffff) * 2 - 1) * 2000);
+  }
+  const res = await vad.analyzeAndTrim(noise);
+  expect(res.usedNeuralVad).toBe(true);
+  expect(res.isSpeech).toBe(false);
+  expect(res.maxProb).toBeLessThan(0.4);
+});
+
+test("isLikelySttHallucination drops Whisper noise phrases on low confidence while keeping clear user thanks", () => {
+  expect(isLikelySttHallucination("Thank you for watching!")).toBe(true);
+  expect(
+    isLikelySttHallucination("Thank you.", {
+      voicedMs: 180,
+      peakRms: 750,
+      noiseFloorRms: 250,
+      maxSpeechProb: 0.42,
+    }),
+  ).toBe(true);
+  expect(
+    isLikelySttHallucination("Thank you.", {
+      voicedMs: 420,
+      peakRms: 2200,
+      noiseFloorRms: 240,
+      maxSpeechProb: 0.92,
+    }),
+  ).toBe(false);
 });

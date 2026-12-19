@@ -307,7 +307,7 @@ export function isSelfEchoTranscript(
 ): boolean {
   if (!nearTts) return false;
   const candWords = normalizeWords(transcript);
-  if (candWords.length < 2) return false;
+  if (candWords.length === 0) return false;
   const candJoined = candWords.join(" ");
 
   for (const entry of recentSpoken) {
@@ -315,12 +315,20 @@ export function isSelfEchoTranscript(
     const spokenWords = normalizeWords(entry.text);
     if (spokenWords.length === 0) continue;
     const spokenJoined = spokenWords.join(" ");
+    const spokenSet = new Set(spokenWords);
+
+    if (candWords.length === 1) {
+      const word = candWords[0]!;
+      if (word.length >= 4 && spokenSet.has(word)) {
+        return true;
+      }
+      continue;
+    }
 
     if (candJoined.length >= 6 && spokenJoined.includes(candJoined)) {
       return true;
     }
 
-    const spokenSet = new Set(spokenWords);
     let matches = 0;
     for (const w of candWords) {
       if (spokenSet.has(w)) matches += 1;

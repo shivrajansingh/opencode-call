@@ -182,10 +182,10 @@ async function streamOneUtterance(
   }
 }
 
-function triggerBargeIn(session: PeerSession): void {
+function triggerBargeIn(session: PeerSession, source = "vad"): void {
   const wasPlaying = session.outbound.isPlaying || session.activeSpeakToken !== null;
   if (wasPlaying) {
-    console.log(`[barge-in] peer=${session.peerId} aborting TTS & flushing audio`);
+    console.log(`[barge-in] peer=${session.peerId} source=${source} aborting TTS & flushing audio`);
   }
   session.bargeInGen += 1;
   interruptPlaybackOnly(session);
@@ -301,7 +301,7 @@ async function handleDataChannelMessage(session: PeerSession, rawMsg: string | B
       });
       enqueueSpeech(session, line, "opencode-android", msg.voice);
     } else if (msg.type === "stop_speaking") {
-      triggerBargeIn(session);
+      triggerBargeIn(session, "stop_speaking");
     } else if (msg.type === "close") {
       sendPeerEvent(session, { type: "session.closed" });
       await cleanupPeer(session.peerId);
@@ -390,7 +390,7 @@ async function createWebRtcAnswer(
     if (remoteTrack.kind !== "audio") return;
     const inbound = new InboundVadPipeline(config, outbound, {
       onUtterance: (payload) => handleUtterance(session, payload),
-      onBargeIn: () => triggerBargeIn(session),
+      onBargeIn: () => triggerBargeIn(session, "vad"),
       onSpeechState: (speaking) => {
         if (speaking && !outbound.isPlaying) {
           broadcast({ type: "call_state", state: "listening" });
@@ -446,7 +446,7 @@ async function cleanupPeer(peerId: string): Promise<void> {
   const session = peers.get(peerId);
   if (!session) return;
   peers.delete(peerId);
-  triggerBargeIn(session);
+  triggerBargeIn(session, "cleanup");
   session.inbound?.close();
   session.outbound.stop();
   try {

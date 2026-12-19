@@ -15,7 +15,7 @@ data class ServerSettings(
     val vadRmsThreshold: Int = 550,
     val vadSilenceMs: Int = 650,
     val bargeInRmsThreshold: Int = 900,
-    val echoGuardDuringTts: Boolean = false,
+    val echoGuardDuringTts: Boolean = true,
     val availableVoices: List<String> = listOf(
         "nadine", "tabitha", "bram", "gareth", "noelle",
         "meredith", "sabrina", "lucian", "weston", "vincent"

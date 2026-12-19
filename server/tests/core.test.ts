@@ -92,3 +92,22 @@ test("isSelfEchoTranscript filters agent TTS echo near playback without blocking
   expect(isSelfEchoTranscript("Check git status", recent, true, now)).toBe(false);
   expect(isSelfEchoTranscript("Hi, how can", recent, false, now)).toBe(false);
 });
+
+test("isSelfEchoTranscript filters single-word TTS echo near playback", () => {
+  const now = 2_000_000;
+  const recent = [{ text: "A story is a narrative that conveys events.", at: now - 400 }];
+  expect(isSelfEchoTranscript("narrative.", recent, true, now)).toBe(true);
+  expect(isSelfEchoTranscript("folders", recent, true, now)).toBe(false);
+  expect(isSelfEchoTranscript("narrative.", recent, false, now)).toBe(false);
+});
+
+test("echo guard during TTS is enabled by default", () => {
+  const tmpFile = resolve(import.meta.dir, "tmp-settings-default.json");
+  rmSync(tmpFile, { force: true });
+  try {
+    const store = new ConfigStore(tmpFile);
+    expect(store.settings.echoGuardDuringTts).toBe(true);
+  } finally {
+    rmSync(tmpFile, { force: true });
+  }
+});

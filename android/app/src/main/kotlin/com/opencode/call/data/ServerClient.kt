@@ -283,7 +283,7 @@ class ServerClient {
             vadRmsThreshold = obj.optInt("vadRmsThreshold", 550),
             vadSilenceMs = obj.optInt("vadSilenceMs", 650),
             bargeInRmsThreshold = obj.optInt("bargeInRmsThreshold", 900),
-            echoGuardDuringTts = obj.optBoolean("echoGuardDuringTts", false),
+            echoGuardDuringTts = obj.optBoolean("echoGuardDuringTts", true),
             availableVoices = voices,
             customVocabulary = vocab,
         )

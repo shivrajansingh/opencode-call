@@ -131,7 +131,7 @@ export class ConfigStore {
       vadSilenceMs: 950,
       bargeInRmsThreshold: 2200,
       bargeInMinFrames: 5,
-      echoGuardDuringTts: false,
+      echoGuardDuringTts: true,
       customVocabulary: [],
     };
   }
@@ -177,7 +177,10 @@ export class ConfigStore {
           defaults.bargeInRmsThreshold,
         ),
         bargeInMinFrames: clampInt(parsed.bargeInMinFrames, 1, 20, defaults.bargeInMinFrames),
-        echoGuardDuringTts: Boolean(parsed.echoGuardDuringTts),
+        echoGuardDuringTts:
+          typeof parsed.echoGuardDuringTts === "boolean"
+            ? parsed.echoGuardDuringTts
+            : defaults.echoGuardDuringTts,
         customVocabulary: vocab,
       };
     } catch {

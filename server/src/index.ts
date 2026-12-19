@@ -10,7 +10,14 @@ import {
   isSelfEchoTranscript,
 } from "./audio";
 import { ConfigStore, HEYGEN_VOICES, getLocalLanIp } from "./config";
-import { OrchestratorManager } from "./orchestrator";
+import {
+  type BridgeCallTurn,
+  type BridgeSessionContext,
+  OrchestratorManager,
+  isTrivialNoiseTranscript,
+  mergeBridgeSessionContext,
+  sanitizeBridgeSessionContext,
+} from "./orchestrator";
 import { SpeechService } from "./speech";
 
 const PORT = Number(process.env.PORT || 8765);
@@ -43,6 +50,8 @@ interface PeerSession {
   peerId: string;
   mode: PeerMode;
   voiceOverride?: string;
+  bridgeSessionContext?: BridgeSessionContext;
+  bridgeTurns: BridgeCallTurn[];
   pc: RTCPeerConnection;
   dc: RTCDataChannel | null;
   outbound: OutboundAudioStream;
@@ -54,6 +63,19 @@ interface PeerSession {
   generation: number;
   bargeInGen: number;
   utteranceChain: Promise<void>;
+}
+
+function recordBridgeTurn(
+  session: PeerSession,
+  role: "user" | "assistant",
+  text: string,
+): void {
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  session.bridgeTurns.push({ role, text: trimmed });
+  if (session.bridgeTurns.length > 8) {
+    session.bridgeTurns.shift();
+  }
 }
 
 const peers = new Map<string, PeerSession>();
@@ -216,7 +238,7 @@ function handleUtterance(session: PeerSession, payload: UtterancePayload): void 
         console.log(`[stt-stale] dropped pre-barge-in transcript: ${JSON.stringify(rawText)}`);
         return;
       }
-      if (!rawText.trim()) {
+      if (!rawText.trim() || isTrivialNoiseTranscript(rawText)) {
         broadcast({ type: "call_state", state: session.outbound.isPlaying ? "speaking" : "listening" });
         return;
       }
@@ -227,12 +249,23 @@ function handleUtterance(session: PeerSession, payload: UtterancePayload): void 
       }
 
       if (session.mode === "client_bridge") {
-        const cleaned = await orchestrator.normalizeTranscriptForClient(rawText);
+        const cleaned = await orchestrator.normalizeTranscriptForClient(
+          rawText,
+          session.bridgeSessionContext,
+          session.bridgeTurns,
+        );
         if (session.bargeInGen !== capturedBargeGen) {
           console.log(`[bridge-stale] dropped pre-barge-in transcript: ${JSON.stringify(cleaned)}`);
           return;
         }
-        console.log(`[bridge-stt] peer=${session.peerId} cleaned=${JSON.stringify(cleaned)}`);
+        if (isTrivialNoiseTranscript(cleaned)) {
+          broadcast({ type: "call_state", state: session.outbound.isPlaying ? "speaking" : "listening" });
+          return;
+        }
+        recordBridgeTurn(session, "user", cleaned);
+        console.log(
+          `[bridge-stt] peer=${session.peerId} session=${session.bridgeSessionContext?.sessionId || "none"} cleaned=${JSON.stringify(cleaned)}`,
+        );
         broadcast({
           type: "transcript",
           role: "user",
@@ -272,13 +305,35 @@ async function handleDataChannelMessage(session: PeerSession, rawMsg: string | B
       text?: string;
       voice?: string;
       summarize?: boolean;
+      sessionContext?: unknown;
+      sessionId?: unknown;
+      sessionTitle?: unknown;
+      directory?: unknown;
+      recentMessages?: unknown;
+      recentTurns?: unknown;
+      isRunning?: unknown;
     };
+    const inlineCtx = sanitizeBridgeSessionContext(msg.sessionContext ?? (msg.type === "session_context" ? msg : undefined));
+    if (inlineCtx) {
+      session.bridgeSessionContext = mergeBridgeSessionContext(session.bridgeSessionContext, inlineCtx);
+    }
+    if (msg.type === "session_context") {
+      console.log(
+        `[bridge-context] peer=${session.peerId} session=${session.bridgeSessionContext?.sessionId || "none"} msgs=${session.bridgeSessionContext?.recentMessages?.length ?? 0}`,
+      );
+      return;
+    }
     if (msg.type === "speak" && msg.text) {
       const spoken =
         msg.summarize === false
           ? msg.text.trim()
-          : await orchestrator.prepareTextForSpeech(msg.text);
+          : await orchestrator.prepareTextForSpeech(
+              msg.text,
+              session.bridgeSessionContext,
+              session.bridgeTurns,
+            );
       console.log(`[bridge-speak] peer=${session.peerId} text=${JSON.stringify(spoken)}`);
+      recordBridgeTurn(session, "assistant", spoken);
       broadcast({
         type: "transcript",
         role: "assistant",
@@ -288,9 +343,14 @@ async function handleDataChannelMessage(session: PeerSession, rawMsg: string | B
       });
       enqueueSpeech(session, spoken, "opencode-android", msg.voice, true);
     } else if (msg.type === "engage" && msg.text) {
-      const line = await orchestrator.generateEngagementLine(msg.text);
+      const line = await orchestrator.generateEngagementLine(
+        msg.text,
+        session.bridgeSessionContext,
+        session.bridgeTurns,
+      );
       if (!line.trim()) return;
       console.log(`[bridge-engage] peer=${session.peerId} line=${JSON.stringify(line)}`);
+      recordBridgeTurn(session, "assistant", line);
       sendPeerEvent(session, { type: "engagement_text", text: line });
       broadcast({
         type: "transcript",
@@ -330,6 +390,7 @@ async function createWebRtcAnswer(
   offerType: string,
   mode: PeerMode = "orchestrator",
   voiceOverride?: string,
+  sessionContext?: BridgeSessionContext,
 ) {
   const peerId = crypto.randomUUID().slice(0, 8);
   const pc = new RTCPeerConnection({
@@ -350,6 +411,8 @@ async function createWebRtcAnswer(
     peerId,
     mode,
     voiceOverride,
+    bridgeSessionContext: sessionContext,
+    bridgeTurns: [],
     pc,
     dc,
     outbound,
@@ -523,8 +586,9 @@ const server = Bun.serve({
       const type = String(body.type || "offer");
       const mode: PeerMode = body.mode === "client_bridge" ? "client_bridge" : "orchestrator";
       const voice = typeof body.voice === "string" ? body.voice : undefined;
+      const sessionContext = sanitizeBridgeSessionContext(body.sessionContext);
       if (!sdp) return jsonResponse({ error: "Missing SDP" }, 400);
-      const answer = await createWebRtcAnswer(sdp, type, mode, voice);
+      const answer = await createWebRtcAnswer(sdp, type, mode, voice, sessionContext);
       return jsonResponse(answer);
     }
 
@@ -549,7 +613,8 @@ const server = Bun.serve({
       let textToSpeak = input;
       let generatedHeader: string | null = null;
       if (newGeneration) {
-        textToSpeak = await orchestrator.generateEngagementLine(input);
+        const sessionContext = sanitizeBridgeSessionContext(body.sessionContext);
+        textToSpeak = await orchestrator.generateEngagementLine(input, sessionContext);
         if (!textToSpeak) {
           return new Response(null, { status: 204, headers: { "Access-Control-Allow-Origin": "*" } });
         }

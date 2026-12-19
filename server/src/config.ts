@@ -127,7 +127,7 @@ export class ConfigStore {
       sttLanguage: "auto",
       orchestratorModel: defaultModel,
       workspaceDir: PROJECT_ROOT,
-      vadRmsThreshold: 850,
+      vadRmsThreshold: 500,
       vadSilenceMs: 950,
       bargeInRmsThreshold: 2200,
       bargeInMinFrames: 5,

@@ -363,9 +363,10 @@ export class InboundVadPipeline {
   private readonly highPass = new HighPassFilter16k();
   private readonly preroll: Int16Array[] = [];
   private readonly speechChunks: Int16Array[] = [];
-  private noiseFloorRms = 260;
+  private noiseFloorRms = 220;
   private inSpeech = false;
   private loudStreak = 0;
+  private softStreak = 0;
   private bargeStreak = 0;
   private silenceMs = 0;
   private speechMs = 0;
@@ -432,8 +433,9 @@ export class InboundVadPipeline {
       return;
     }
 
-    const adaptiveVadThreshold = Math.max(s.vadRmsThreshold, Math.round(this.noiseFloorRms * 2.2));
-    const keepSpeechThreshold = Math.max(320, Math.round(adaptiveVadThreshold * 0.45));
+    const adaptiveVadThreshold = Math.max(s.vadRmsThreshold, Math.round(this.noiseFloorRms * 2.0));
+    const softOnsetThreshold = Math.max(340, Math.round(adaptiveVadThreshold * 0.55));
+    const keepSpeechThreshold = Math.max(260, Math.round(adaptiveVadThreshold * 0.4));
     const adaptiveBargeThreshold = Math.max(
       s.bargeInRmsThreshold,
       Math.round(this.noiseFloorRms * 3.0),
@@ -457,9 +459,10 @@ export class InboundVadPipeline {
         if (rms < adaptiveBargeThreshold) {
           this.preroll.length = 0;
           this.loudStreak = 0;
+          this.softStreak = 0;
         } else {
           this.preroll.push(pcm16);
-          if (this.preroll.length > 8) this.preroll.shift();
+          if (this.preroll.length > 10) this.preroll.shift();
         }
         return;
       }
@@ -470,40 +473,48 @@ export class InboundVadPipeline {
     if (!this.inSpeech && !bargedInNow && now < this.cooldownUntilMs) {
       this.preroll.length = 0;
       this.loudStreak = 0;
+      this.softStreak = 0;
       return;
     }
 
     const isOnsetLoud = rms >= adaptiveVadThreshold;
+    const isSoftLoud = rms >= softOnsetThreshold;
     const isKeepLoud = rms >= keepSpeechThreshold;
 
     if (!this.inSpeech) {
       // Adapt noise floor down quickly on quiet frames, and only very slowly upward on low ambient frames
-      if (!playing && !isOnsetLoud) {
+      if (!playing && !isSoftLoud) {
         if (rms < this.noiseFloorRms) {
-          this.noiseFloorRms = Math.max(120, this.noiseFloorRms * 0.94 + rms * 0.06);
-        } else if (rms < Math.min(s.vadRmsThreshold * 0.8, this.noiseFloorRms * 1.6)) {
-          this.noiseFloorRms = Math.min(1800, this.noiseFloorRms * 0.995 + rms * 0.005);
+          this.noiseFloorRms = Math.max(110, this.noiseFloorRms * 0.94 + rms * 0.06);
+        } else if (rms < Math.min(s.vadRmsThreshold * 0.7, this.noiseFloorRms * 1.5)) {
+          this.noiseFloorRms = Math.min(1400, this.noiseFloorRms * 0.995 + rms * 0.005);
         }
       }
       this.preroll.push(pcm16);
-      if (this.preroll.length > 22) this.preroll.shift();
+      if (this.preroll.length > 50) this.preroll.shift(); // 1000 ms pre-roll to preserve quiet opening words
 
-      if (isOnsetLoud || bargedInNow) {
+      if (isOnsetLoud) {
         this.loudStreak += 1;
-        if (bargedInNow || this.loudStreak >= 3) {
-          this.inSpeech = true;
-          this.silenceMs = 0;
-          this.speechMs = this.preroll.length * frameMs;
-          this.voicedMs = Math.max(this.loudStreak, 1) * frameMs;
-          this.peakRms = rms;
-          this.nearTts = playing || now - this.lastPlayingAtMs < 3500;
-          this.speechChunks.length = 0;
-          this.speechChunks.push(...this.preroll);
-          this.preroll.length = 0;
-          void this.callbacks.onSpeechState?.(true);
-        }
       } else {
         this.loudStreak = 0;
+      }
+      if (isSoftLoud) {
+        this.softStreak += 1;
+      } else {
+        this.softStreak = 0;
+      }
+
+      if (bargedInNow || this.loudStreak >= 3 || this.softStreak >= 6) {
+        this.inSpeech = true;
+        this.silenceMs = 0;
+        this.speechMs = this.preroll.length * frameMs;
+        this.voicedMs = Math.max(this.loudStreak, this.softStreak, 1) * frameMs;
+        this.peakRms = rms;
+        this.nearTts = playing || now - this.lastPlayingAtMs < 3500;
+        this.speechChunks.length = 0;
+        this.speechChunks.push(...this.preroll);
+        this.preroll.length = 0;
+        void this.callbacks.onSpeechState?.(true);
       }
       return;
     }
@@ -521,9 +532,10 @@ export class InboundVadPipeline {
     if (this.silenceMs >= s.vadSilenceMs || this.speechMs >= 45000) {
       this.inSpeech = false;
       this.loudStreak = 0;
+      this.softStreak = 0;
       void this.callbacks.onSpeechState?.(false);
 
-      if (this.voicedMs >= 200 && this.speechChunks.length > 0) {
+      if (this.voicedMs >= 160 && this.speechChunks.length > 0) {
         const totalLen = this.speechChunks.reduce((acc, c) => acc + c.length, 0);
         const combined = new Int16Array(totalLen);
         let offset = 0;
